@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Project data (your music collection — don't commit)
+data/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.dac
+*.ecdc
+
+# keep the sample placeholder dir tracked but not its contents
+!data/.gitkeep
+
+# logs
+*.log
+pip_torch*.log
