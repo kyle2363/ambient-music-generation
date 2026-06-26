@@ -21,7 +21,9 @@ Training recipe (from architecture.md):
     - Max seq len ~2048 (fits 10s clips at n_q=4)
 
 Run training:
-    .\\.venv\\Scripts\\python.exe -m src.train --epochs 50 --batch_size 8 --grad_accum 4
+    .\\.venv\\Scripts\\python.exe -m src.train --batch_size 8 --grad_accum 4 --max_steps 8450
+
+    .\.venv\Scripts\python.exe -m src.train --resume checkpoints\lm_best.pt --max_steps 25000
 
 Run the test:
     .\\.venv\\Scripts\\python.exe -m pytest tests/test_train.py -s
@@ -30,10 +32,13 @@ Run the test:
 
 from __future__ import annotations
 
+import csv
 import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from tqdm import tqdm
 
 import torch
 import torch.nn.functional as F
@@ -46,7 +51,8 @@ from .dataset import (
     collate_fn,
     LM_N_CODEBOOKS,
 )
-from .encode import CODEBOOK_SIZE
+from .encode import CODEBOOK_SIZE, SAMPLE_RATE, save_audio
+from .generate import generate_audio
 
 
 # ============================================================================
@@ -54,40 +60,26 @@ from .encode import CODEBOOK_SIZE
 # ============================================================================
 @dataclass
 class TrainConfig:
-    """Configuration for the training loop.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    Fields:
-    batch_size   : int   = 8         # physical batch (fits in 16GB with bf16)
-    grad_accum   : int   = 4         # gradient accumulation steps
-    lr           : float = 3e-4      # peak learning rate
-    weight_decay : float = 0.1
-    warmup_steps : int   = 2000      # linear warmup
-    max_steps    : int   = 50000     # total optimizer steps (not epochs)
-    eval_every   : int   = 1000      # steps between eval checks
-    save_every   : int   = 5000      # steps between checkpoint saves
-    out_dir      : str   = "checkpoints"
-    bf16         : bool  = True      # use bf16 autocast
-    label_smooth : float = 0.1       # cross-entropy label smoothing
-    seed         : int   = 42
-
-    Why not epochs? With 210 clips and batch 8, one epoch = ~26 steps.
-    50k steps / 26 = ~1900 epochs — "epochs" is meaningless. Count steps.
-    """
-    batch_size: int = 8
-    grad_accum: int = 4
+    batch_size: int = 16
+    grad_accum: int = 2
     lr: float = 3e-4
     weight_decay: float = 0.1
     warmup_steps: int = 2000
     max_steps: int = 50000
     eval_every: int = 1000
-    save_every: int = 5000
+    save_every: int = 2000
     out_dir: str = "checkpoints"
     bf16: bool = True
     label_smooth: float = 0.1
     seed: int = 42
+    val_size: int = 168
+    patience: int = 5
+    ema_decay: float = 0.999
+    use_ema: bool = True
+    eval_generate: bool = True
+    eval_seconds: float = 3.0
+    log_csv: str | None = "checkpoints/training_log.csv"
+    resume: str | None = None
 
 
 # ============================================================================
@@ -159,12 +151,14 @@ def train_step(
     and the optimizer step. This function only does forward+backward so it
     composes cleanly with gradient accumulation.
     """
-    targets = tokens.clone()
-    targets[:, :-1] = tokens[:, 1:]      # shift left
-    targets[:, -1] = pad_token           # last position predicts pad (ignore)
-    targets[~mask] = pad_token
-
-    logits = model(tokens)
+    # Next-token prediction via shifted views — no full-tensor clone.
+    # logits[:, t] predicts tokens[:, t+1]; pad positions are masked to
+    # pad_token so cross_entropy ignores them via ignore_index.
+    logits = model(tokens)[:, :-1, :]
+    target_mask = mask[:, 1:]
+    # masked_fill (non-inplace) returns a NEW tensor so we don't mutate the
+    # tokens view that autograd needs for the embedding backward.
+    targets = tokens[:, 1:].masked_fill(~target_mask, pad_token)
 
     loss = F.cross_entropy(
         logits.reshape(-1, logits.size(-1)),
@@ -260,41 +254,95 @@ def train(config: TrainConfig) -> None:
     """
     torch.manual_seed(config.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = AudioLM(ModelConfig()).to(device)
-    print(f"Model params: {model.num_params()/1e6:.1f}M")
-    if device == "cuda":
-        model = torch.compile(model)
-        print("torch.compile enabled")
-    dataset = AudioCodeDataset(CACHE_DIR)
-    loader = DataLoader(dataset, batch_size=config.batch_size,
-                        shuffle=True, collate_fn=collate_fn,
-                        num_workers=0, drop_last=True)
-    optimizer = torch.optim.AdamW(
-             model.parameters(), lr=config.lr, weight_decay=config.weight_decay,
-             betas=(0.9, 0.95))
-    Path(config.out_dir).mkdir(parents=True, exist_ok=True)
 
-    step = 0
-    loader_iter = iter(loader)
-    model.train()
+    raw_model = AudioLM(ModelConfig()).to(device)
+
+    resume_step = 0
+    best_val_loss = float("inf")
+    if config.resume:
+        import sys as _sys
+        torch.serialization.add_safe_globals([TrainConfig])
+        setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", TrainConfig)
+        ckpt = torch.load(config.resume, map_location=device, weights_only=False)
+        sd = ckpt["model"]
+        if any(k.startswith("_orig_mod.") for k in sd):
+            sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+        raw_model.load_state_dict(sd)
+        resume_step = ckpt.get("step", 0)
+        best_val_loss = ckpt.get("val_loss", float("inf"))
+        print(f"resumed from {config.resume} at step {resume_step} (val_loss={best_val_loss:.4f})")
+
+    # mode="default" compiles via TorchDynamo inductor for ~2x speedup without
+    # CUDA graphs, which avoids shape-sensitive captures that break when the
+    # sequence length changes (e.g. BOS prepend or variable-length batches).
+    # "reduce-overhead" would be faster but fails on shape mismatch resume.
+    model = torch.compile(raw_model, mode="default") if device == "cuda" else raw_model
+    print(f"Model params: {raw_model.num_params()/1e6:.1f}M")
+    if device == "cuda":
+        print("torch.compile enabled")
+
+    train_ds = AudioCodeDataset(CACHE_DIR, subset="train", val_size=config.val_size)
+    val_ds = AudioCodeDataset(CACHE_DIR, subset="val", val_size=config.val_size)
+    train_loader = DataLoader(train_ds, batch_size=config.batch_size,
+                              shuffle=True, collate_fn=collate_fn,
+                              num_workers=0, drop_last=True)
+    val_loader = DataLoader(val_ds, batch_size=config.batch_size,
+                            shuffle=False, collate_fn=collate_fn,
+                            num_workers=0, drop_last=False)
+
+    optimizer = torch.optim.AdamW(
+             raw_model.parameters(), lr=config.lr, weight_decay=config.weight_decay,
+             betas=(0.9, 0.95))
+
+    ema_model = None
+    if config.use_ema:
+        ema_model = AudioLM(ModelConfig()).to(device)
+        if config.resume and "ema_model" in ckpt:
+            ema_sd = ckpt["ema_model"]
+            if any(k.startswith("_orig_mod.") for k in ema_sd):
+                ema_sd = {k.replace("_orig_mod.", "", 1): v for k, v in ema_sd.items()}
+            ema_model.load_state_dict(ema_sd)
+        else:
+            ema_model.load_state_dict(raw_model.state_dict())
+        ema_model.eval()
+        print("EMA enabled")
+
+    Path(config.out_dir).mkdir(parents=True, exist_ok=True)
+    (Path(config.out_dir) / "samples").mkdir(parents=True, exist_ok=True)
+
+    step = resume_step
+    loader_iter = iter(train_loader)
+    raw_model.train()
+    pbar = tqdm(initial=resume_step, total=config.max_steps,
+                desc="train", unit="step", dynamic_ncols=True)
+    steps_without_improvement = 0
     while step < config.max_steps:
-        accum_loss = 0.0
+        # Accumulate loss on-device across grad-accum micro-batches and call
+        # .item() only ONCE per optimizer step. Calling .item() per micro-batch
+        # forces a CUDA sync that serializes CPU/GPU and is the dominant cost on
+        # this small model (overhead-bound regime).
+        running_loss = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(config.grad_accum):
             try:
                 tokens, mask = next(loader_iter)
             except StopIteration:
-                loader_iter = iter(loader)
+                loader_iter = iter(train_loader)
                 tokens, mask = next(loader_iter)
             tokens, mask = tokens.to(device), mask.to(device)
 
+            # Mark the CUDA-graph step boundary before every forward so the
+            # reduce-overhead compiler mode can replay the graph per iteration
+            # instead of seeing stale tensor overwrites across micro-batches.
+            if device == "cuda":
+                torch.compiler.cudagraph_mark_step_begin()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
                 loss = train_step(model, tokens, mask,
                                 pad_token=CODEBOOK_SIZE,
                                 label_smooth=config.label_smooth)
             (loss / config.grad_accum).backward()
-            accum_loss += loss.item()
+            running_loss += loss.detach()
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
 
         lr = get_lr(step, config)
         for pg in optimizer.param_groups:
@@ -302,17 +350,101 @@ def train(config: TrainConfig) -> None:
 
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
+
+        if config.use_ema:
+            with torch.no_grad():
+                for ema_p, model_p in zip(ema_model.parameters(), raw_model.parameters()):
+                    ema_p.mul_(config.ema_decay).add_(model_p, alpha=1 - config.ema_decay)
+
+        avg_loss = (running_loss / config.grad_accum).item()
+
         step += 1
+        pbar.update(1)
+        pbar.set_postfix(loss=f"{avg_loss:.4f}", lr=f"{lr:.2e}")
 
         if step % 100 == 0:
-            print(f"step {step}/{config.max_steps}  loss={accum_loss/config.grad_accum:.4f}  lr={lr:.2e}")
+            if config.log_csv:
+                log_path = Path(config.log_csv)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                is_new = not log_path.exists()
+                with open(log_path, "a", newline="") as f:
+                    w = csv.writer(f)
+                    if is_new:
+                        w.writerow(["step", "train_loss", "lr"])
+                    w.writerow([step, f"{avg_loss:.4f}", f"{lr:.2e}"])
 
         if step % config.eval_every == 0:
-            pass
+            eval_model = ema_model if config.use_ema else raw_model
+            eval_model.eval()
+
+            val_loss_total = 0.0
+            val_batches = 0
+            for val_tokens, val_mask in val_loader:
+                val_tokens = val_tokens.to(device)
+                val_mask = val_mask.to(device)
+                with torch.no_grad():
+                    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
+                        logits = eval_model(val_tokens)[:, :-1, :]
+                        targets = val_tokens[:, 1:].masked_fill(~val_mask[:, 1:], CODEBOOK_SIZE)
+                        vloss = F.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)),
+                            targets.reshape(-1),
+                            ignore_index=CODEBOOK_SIZE,
+                        )
+                val_loss_total += vloss.item()
+                val_batches += 1
+            val_loss = val_loss_total / val_batches
+            pbar.write(f"step {step}  val_loss={val_loss:.4f}")
+
+            if config.log_csv:
+                log_path = Path(config.log_csv)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                is_new = not log_path.exists()
+                with open(log_path, "a", newline="") as f:
+                    w = csv.writer(f)
+                    if is_new:
+                        w.writerow(["step", "val_loss"])
+                    w.writerow([step, f"{val_loss:.4f}"])
+
+            if config.eval_generate:
+                try:
+                    wav = generate_audio(eval_model, seconds=config.eval_seconds,
+                                         device=device, use_cache=True)
+                    sample_path = Path(config.out_dir) / "samples" / f"step{step}.wav"
+                    save_audio(wav, str(sample_path), sample_rate=SAMPLE_RATE)
+                    pbar.write(f"saved sample: {sample_path}")
+                except Exception:
+                    pbar.write("eval sample generation failed (model may be too early)")
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                steps_without_improvement = 0
+                ckpt_save = {"model": raw_model.state_dict(),
+                             "step": step, "val_loss": val_loss, "config": config}
+                if config.use_ema and ema_model is not None:
+                    ckpt_save["ema_model"] = ema_model.state_dict()
+                best_path = Path(config.out_dir) / "lm_best.pt"
+                torch.save(ckpt_save, best_path)
+                pbar.write(f"best model saved (val_loss={val_loss:.4f})")
+            else:
+                steps_without_improvement += 1
+                if steps_without_improvement >= config.patience:
+                    pbar.write(f"early stopping after {config.patience} evals without improvement "
+                               f"(best val_loss={best_val_loss:.4f})")
+                    break
+
+            raw_model.train()
+
         if step % config.save_every == 0:
+            ckpt_save = {"model": raw_model.state_dict(),
+                         "step": step, "config": config}
+            if config.use_ema and ema_model is not None:
+                ckpt_save["ema_model"] = ema_model.state_dict()
             ckpt = Path(config.out_dir) / f"lm_step{step}.pt"
-            torch.save({"model": model.state_dict(), "step": step, "config": config}, ckpt)
-            print(f"saved {ckpt}")
+            torch.save(ckpt_save, ckpt)
+            pbar.write(f"saved {ckpt}")
+
+    pbar.close()
 
 
 
@@ -321,16 +453,6 @@ def train(config: TrainConfig) -> None:
 #  CLI
 # ============================================================================
 def _cli() -> None:
-    """CLI entry point for training.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. import argparse
-    2. parser with --batch_size, --grad_accum, --max_steps, --lr, --out_dir
-    3. Build TrainConfig from args (use defaults for the rest).
-    4. Call train(config).
-    """
     import argparse
 
     parser = argparse.ArgumentParser(description="Train AudioLM")
@@ -339,6 +461,8 @@ def _cli() -> None:
     parser.add_argument("--max_steps", type=int, default=50000)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--out_dir", type=str, default="checkpoints")
+    parser.add_argument("--resume", type=str, default=None,
+                        help="Resume from a checkpoint file")
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -347,6 +471,7 @@ def _cli() -> None:
         max_steps=args.max_steps,
         lr=args.lr,
         out_dir=args.out_dir,
+        resume=args.resume,
     )
     train(config)
 

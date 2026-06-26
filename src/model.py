@@ -204,20 +204,40 @@ class CausalSelfAttention(nn.Module):
         self.attn_drop = nn.Dropout(dropout)
         self.resid_drop = nn.Dropout(dropout)
 
-    def forward(self, x: torch.Tensor, rope: "RotaryEmbedding", cos, sin) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        rope: "RotaryEmbedding",
+        cos, sin,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         B, T, C = x.shape
-        qkv = self.qkv(x)  
-        q, k, v = qkv.split(C, dim=-1)   
+        qkv = self.qkv(x)
+        q, k, v = qkv.split(C, dim=-1)
         q = q.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = k.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        q = RotaryEmbedding.apply_rope(q, cos, sin)
-        k = RotaryEmbedding.apply_rope(k, cos, sin)
         dropout_p = self.attn_drop.p if self.training else 0.0
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=dropout_p)
+
+        if past_kv is not None:
+            past_k, past_v = past_kv
+            cos_new = cos.unsqueeze(0).unsqueeze(0)
+            sin_new = sin.unsqueeze(0).unsqueeze(0)
+            q = RotaryEmbedding.apply_rope(q, cos_new, sin_new)
+            k = RotaryEmbedding.apply_rope(k, cos_new, sin_new)
+            k = torch.cat([past_k, k], dim=2)
+            v = torch.cat([past_v, v], dim=2)
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=False, dropout_p=dropout_p)
+        else:
+            cos_exp = cos.unsqueeze(0).unsqueeze(0)
+            sin_exp = sin.unsqueeze(0).unsqueeze(0)
+            q = RotaryEmbedding.apply_rope(q, cos_exp, sin_exp)
+            k = RotaryEmbedding.apply_rope(k, cos_exp, sin_exp)
+            out = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=dropout_p)
+
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         out = self.resid_drop(self.proj(out))
-        return out
+        return out, (k, v)
 
 
 # ============================================================================
@@ -297,10 +317,16 @@ class TransformerBlock(nn.Module):
         self.ff = FeedForward(config.d_model, config.d_ff, config.dropout)
         self.rope = rope
 
-    def forward(self, x: torch.Tensor, cos, sin) -> torch.Tensor:
-        x = x + self.attn(self.ln1(x), self.rope, cos, sin)
-        x = x + self.ff(self.ln2(x))       
-        return x
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos, sin,
+        past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        attn_out, present_kv = self.attn(self.ln1(x), self.rope, cos, sin, past_kv=past_kv)
+        x = x + attn_out
+        x = x + self.ff(self.ln2(x))
+        return x, present_kv
 
 
 # ============================================================================
@@ -360,14 +386,36 @@ class AudioLM(nn.Module):
         self.ln_f = nn.LayerNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        past_kvs: list | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, list]:
         x = self.token_emb(tokens)
         x = self.drop(x)
+
+        if past_kvs is not None:
+            past_len = 0
+            if len(past_kvs) > 0 and past_kvs[0] is not None:
+                past_len = past_kvs[0][0].size(2)
+            T_new = tokens.size(1)
+            cos_full, sin_full = self.rope(past_len + T_new, x.device)
+            cos = cos_full[past_len:past_len + T_new]
+            sin = sin_full[past_len:past_len + T_new]
+            present_kvs = []
+            for i, block in enumerate(self.blocks):
+                pk = past_kvs[i] if i < len(past_kvs) else None
+                x, pk_out = block(x, cos, sin, past_kv=pk)
+                present_kvs.append(pk_out)
+            x = self.ln_f(x)
+            logits = self.lm_head(x)
+            return logits, present_kvs
+
         cos, sin = self.rope(tokens.size(1), x.device)
-        for block in self.blocks: 
-            x = block(x, cos, sin)
+        for block in self.blocks:
+            x, _ = block(x, cos, sin, past_kv=None)
         x = self.ln_f(x)
-        logits = self.lm_head(x)     
+        logits = self.lm_head(x)
         return logits
 
     def num_params(self) -> int:

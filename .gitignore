@@ -17,6 +17,17 @@ data/
 # keep the sample placeholder dir tracked but not its contents
 !data/.gitkeep
 
+# Checkpoints & training artifacts
+checkpoints/
+*.pt
+
 # logs
 *.log
 pip_torch*.log
+
+# Additional audio formats
+*.aac
+*.opus
+
+# IDE
+.vscode/

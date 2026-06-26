@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import tempfile
 from pathlib import Path
 
@@ -9,8 +10,15 @@ import soundfile as sf
 import torch
 
 from src.model import AudioLM, ModelConfig
+from src.train import TrainConfig
 from src.gui.inference import get_available_checkpoints, load_checkpoint, run_generate
 from src.gui.audio_io import save_wav
+
+
+# The checkpoint unpickler looks for TrainConfig in __main__.
+# Mirror the strategy used in inference.py so tests can load checkpoints.
+torch.serialization.add_safe_globals([(TrainConfig, "__main__.TrainConfig"), TrainConfig])
+setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", TrainConfig)
 
 
 def _make_tiny_model() -> AudioLM:
@@ -29,20 +37,27 @@ def _make_tiny_model() -> AudioLM:
     return model
 
 
-def test_load_checkpoint_missing_config(tmp_path):
-    path = tmp_path / "bad.pt"
-    torch.save({"model": {"foo": torch.zeros(1)}}, path)
-    with pytest.raises(ValueError, match="missing 'config'"):
-        load_checkpoint(str(path), device="cpu")
-
-
 def test_load_checkpoint_roundtrip(tmp_path):
-    model = _make_tiny_model()
+    """Checkpoint saved by train.py format: TrainConfig + ModelConfig() model."""
+    model = AudioLM(ModelConfig())
+    model.eval()
+    train_cfg = TrainConfig()
     path = tmp_path / "good.pt"
-    torch.save({"config": model.config, "model": model.state_dict()}, path)
+    torch.save({"model": model.state_dict(), "step": 100, "config": train_cfg}, path)
+
     loaded = load_checkpoint(str(path), device="cpu")
     assert isinstance(loaded, AudioLM)
-    assert loaded.config.d_model == 64
+    assert loaded.config.d_model == 512
+    assert loaded.config.n_layers == 8
+    assert loaded.config.n_codebooks == 4
+
+
+def test_load_checkpoint_missing_model_key(tmp_path):
+    """Loading a bad checkpoint should raise a clear error."""
+    path = tmp_path / "bad.pt"
+    torch.save({"step": 100}, path)
+    with pytest.raises(KeyError, match="model"):
+        load_checkpoint(str(path), device="cpu")
 
 
 def test_generate_smoke():

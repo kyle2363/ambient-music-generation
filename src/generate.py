@@ -121,74 +121,57 @@ def sample(
     top_k: int = 0,
     top_p: float = 0.9,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    use_cache: bool = True,
 ) -> torch.Tensor:
-    """Autoregressively sample a flat token sequence from the model.
-
-    Parameters
-    ----------
-    model : AudioLM
-        The trained (or partially trained) model, in eval mode.
-    n_tokens : int
-        Number of flat tokens to generate. For 10s @ n_q=4:
-        T_frames = 10 * 75 = 750, T' = 750 + 3 = 753, flat = 753 * 4 = 3012.
-        Pass n_tokens = T_frames * n_q (approximately).
-    n_q : int
-        Number of codebooks (4 for the LM).
-    temperature, top_k, top_p : sampling controls.
-    device : str
-
-    Returns
-    -------
-    flat : torch.Tensor  shape [n_tokens]  dtype long
-        The generated flat token sequence.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. model.eval()
-       bos = CODEBOOK_SIZE   # the special BOS/PAD token id
-       tokens = torch.tensor([[bos]], dtype=torch.long, device=device)  # [1, 1]
-
-    2. for _ in range(n_tokens):
-         logits = model(tokens)                  # [1, T, vocab]
-         next_logits = logits[:, -1, :]          # [1, vocab]  (last position)
-         next_logits = apply_temperature(next_logits, temperature)
-         next_logits = apply_top_k(next_logits, top_k)
-         next_logits = apply_top_p(next_logits, top_p)
-         if temperature == 0:
-             next_token = next_logits.argmax(dim=-1, keepdim=True)   # greedy
-         else:
-             probs = F.softmax(next_logits, dim=-1)
-             next_token = torch.multinomial(probs, num_samples=1)    # [1, 1]
-         tokens = torch.cat([tokens, next_token], dim=1)            # [1, T+1]
-
-    3. Return tokens[0, 1:]   # drop the BOS, keep the generated tokens [n_tokens]
-
-    Notes:
-    - This is O(n_tokens^2) because we re-run the full forward each step.
-      For a 3000-token sequence this is fine on a 5080. For longer clips,
-      use KV-cache (an optimization for later).
-    - torch.no_grad() is applied via the decorator — we never train here.
-    - Sampling is stochastic; set torch.manual_seed(seed) for reproducibility.
-    """
     model.eval()
-    bos = CODEBOOK_SIZE   # the special BOS/PAD token id
-    tokens = torch.tensor([[bos]], dtype=torch.long, device=device)  # [1, 1]
+    bos = CODEBOOK_SIZE
 
-    for _ in range(n_tokens):
-        logits = model(tokens)                  # [1, T, vocab]
-        next_logits = logits[:, -1, :]          # [1, vocab]  (last position)
+    if use_cache:
+        bos_tokens = torch.tensor([[bos]], dtype=torch.long, device=device)
+        logits, past_kvs = model(bos_tokens, past_kvs=[])
+
+        next_logits = logits[:, -1, :]
         next_logits = apply_temperature(next_logits, temperature)
         next_logits = apply_top_k(next_logits, top_k)
         next_logits = apply_top_p(next_logits, top_p)
         if temperature == 0:
-            next_token = next_logits.argmax(dim=-1, keepdim=True)   # greedy
+            next_token = next_logits.argmax(dim=-1, keepdim=True)
         else:
             probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)    # [1, 1]
-        tokens = torch.cat([tokens, next_token], dim=1)            # [1, T+1]
+            next_token = torch.multinomial(probs, num_samples=1)
 
-    return tokens[0, 1:]                                           # drop BOS, [n_tokens]
+        generated = [bos_tokens, next_token]
+
+        for _ in range(n_tokens - 1):
+            logits, past_kvs = model(next_token, past_kvs=past_kvs)
+            next_logits = logits[:, -1, :]
+            next_logits = apply_temperature(next_logits, temperature)
+            next_logits = apply_top_k(next_logits, top_k)
+            next_logits = apply_top_p(next_logits, top_p)
+            if temperature == 0:
+                next_token = next_logits.argmax(dim=-1, keepdim=True)
+            else:
+                probs = F.softmax(next_logits, dim=-1)
+                next_token = torch.multinomial(probs, num_samples=1)
+            generated.append(next_token)
+
+        return torch.cat(generated, dim=1)[0, 1:]
+
+    bos_tokens = torch.tensor([[bos]], dtype=torch.long, device=device)
+    for _ in range(n_tokens):
+        logits = model(bos_tokens)
+        next_logits = logits[:, -1, :]
+        next_logits = apply_temperature(next_logits, temperature)
+        next_logits = apply_top_k(next_logits, top_k)
+        next_logits = apply_top_p(next_logits, top_p)
+        if temperature == 0:
+            next_token = next_logits.argmax(dim=-1, keepdim=True)
+        else:
+            probs = F.softmax(next_logits, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1)
+        bos_tokens = torch.cat([bos_tokens, next_token], dim=1)
+
+    return bos_tokens[0, 1:]
 
 
 # ============================================================================
@@ -202,46 +185,12 @@ def generate_audio(
     top_k: int = 0,
     top_p: float = 0.9,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    use_cache: bool = True,
 ) -> torch.Tensor:
-    """Full generation pipeline: sample codes -> decode to waveform.
-
-    Parameters
-    ----------
-    model : AudioLM (eval mode)
-    seconds : desired output length in seconds
-    n_q : number of codebooks
-    temperature, top_k, top_p : sampling controls
-    device : str
-
-    Returns
-    -------
-    wav : torch.Tensor  shape [1, T]  float32 in [-1, 1]
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. frame_rate = 75   # EnCodec 24kHz stride 320 -> 75 Hz
-    2. n_frames = int(seconds * frame_rate)
-    3. n_tokens = n_frames * n_q    # flat length (approx; delay adds n_q-1 but
-       the LM generates one token per position; calibrate to match the
-       flatten strategy you used in delay_pattern.py)
-       Actually: with Strategy A (interleave, T' * n_q tokens), the LM
-       generates n_frames * n_q tokens to fill n_frames columns of n_q rows.
-    4. flat = sample(model, n_tokens, n_q, temperature, top_k, top_p, device)
-    5. delayed = unflatten_delayed(flat, n_q)         # [n_q, T']
-    6. codes = revert_delay_pattern(delayed, n_frames) # [n_q, n_frames]
-    7. codes = codes.unsqueeze(0)                      # [1, n_q, n_frames]
-    8. wav = decode_audio(codes, sample_rate=24000, device=device)
-    9. Return wav
-
-    If the generated audio is silence or noise, the model is undertrained.
-    With ~50k steps you should hear something musical. With fewer steps
-    you'll get rhythmic noise. Keep training and re-generate.
-    """
     frame_rate = 75
     n_frames = int(seconds * frame_rate)
     n_tokens = (n_frames + n_q - 1) * n_q
-    flat = sample(model, n_tokens, n_q, temperature, top_k, top_p, device)
+    flat = sample(model, n_tokens, n_q, temperature, top_k, top_p, device, use_cache=use_cache)
     delayed = unflatten_delayed(flat, n_q) 
     codes = revert_delay_pattern(delayed, n_frames)
     codes = codes.unsqueeze(0)       
@@ -296,12 +245,18 @@ def _cli() -> None:
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--use_ema", action="store_true",
+                        help="Use EMA weights if available in checkpoint")
     args = parser.parse_args()
 
     ckpt = torch.load(args.checkpoint, map_location=args.device)
     config = ckpt["config"]
+    model_weight_key = "model"
+    if args.use_ema and "ema_model" in ckpt:
+        model_weight_key = "ema_model"
+        print("using EMA weights")
     model = AudioLM(config).to(args.device)
-    model.load_state_dict(ckpt["model"])
+    model.load_state_dict(ckpt[model_weight_key])
     model.eval()
 
     if args.seed is not None:
