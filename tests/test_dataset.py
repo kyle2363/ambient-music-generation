@@ -19,13 +19,14 @@ def _make_sine_wav(path: Path, duration_sec: float = 16.0) -> None:
 
 
 def _dummy_encode(wav, sample_rate, device="cpu", bandwidth=3.0):
-    wav_len = wav.shape[-1]
+    """Return fake codes [B, n_q, T_frames]."""
+    if wav.ndim == 3:
+        B = wav.shape[0]
+    else:
+        B = 1
     clip_samples = int(10.0 * SAMPLE_RATE)
-    if wav_len < clip_samples:
-        pad_len = clip_samples - wav_len
-        wav = torch.nn.functional.pad(wav, (0, pad_len))
     n_frames = clip_samples // 320
-    codes = torch.randint(0, 1024, (1, LM_N_CODEBOOKS, n_frames), dtype=torch.long)
+    codes = torch.randint(0, 1024, (B, LM_N_CODEBOOKS, n_frames), dtype=torch.long)
     return codes
 
 
@@ -51,9 +52,12 @@ def test_precompute_cache_multi_clip(monkeypatch, tmp_path):
     ds = AudioCodeDataset(str(cache_dir))
     assert len(ds) == 3
     for i in range(3):
-        flat = ds[i]
-        assert flat.ndim == 1
-        assert flat.dtype == torch.long
+        clip = ds[i]
+        # Parallel-head dataset items are [T, n_q] long tensors.
+        assert clip.ndim == 2, f"expected 2-D, got shape {tuple(clip.shape)}"
+        assert clip.dtype == torch.long
+        assert clip.shape[-1] == LM_N_CODEBOOKS, \
+            f"expected n_q={LM_N_CODEBOOKS}, got {clip.shape[-1]}"
 
 
 def test_precompute_cache_short_song(monkeypatch, tmp_path):

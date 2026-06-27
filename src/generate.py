@@ -31,9 +31,7 @@ import torch
 import torch.nn.functional as F
 
 from .model import AudioLM, ModelConfig
-from .delay_pattern import revert_delay_pattern, unflatten_delayed
-from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS, decode_audio, save_audio
-from .dataset import LM_BANDWIDTH
+from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS, FRAME_RATE, decode_audio, save_audio
 
 
 # ============================================================================
@@ -110,12 +108,33 @@ def apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
 
 
 # ============================================================================
-#  Sample a sequence from the model
+#  Sample a sequence from the model (parallel codebook head)
 # ============================================================================
+@torch.no_grad()
+def _sample_frame(
+    logits: torch.Tensor,    # [B, n_q, vocab]
+    temperature: float,
+    top_k: int,
+    top_p: float,
+) -> torch.Tensor:
+    """For each codebook, sample one code from its logits row. Returns [B, n_q]."""
+    B, n_q, V = logits.shape
+    flat = logits.reshape(B * n_q, V)
+    flat = apply_temperature(flat, temperature)
+    flat = apply_top_k(flat, top_k)
+    flat = apply_top_p(flat, top_p)
+    if temperature == 0:
+        sampled = flat.argmax(dim=-1, keepdim=True)
+    else:
+        probs = F.softmax(flat, dim=-1)
+        sampled = torch.multinomial(probs, num_samples=1)
+    return sampled.reshape(B, n_q)
+
+
 @torch.no_grad()
 def sample(
     model: AudioLM,
-    n_tokens: int,
+    n_frames: int,
     n_q: int = LM_N_CODEBOOKS,
     temperature: float = 1.0,
     top_k: int = 0,
@@ -123,59 +142,41 @@ def sample(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     use_cache: bool = True,
 ) -> torch.Tensor:
+    """Generate ``n_frames`` parallel-codebook codes.
+
+    Returns a [n_q, n_frames] long tensor — ready for decode_audio.
+    """
     model.eval()
-    bos = CODEBOOK_SIZE
+    bos_frame = torch.full((1, 1, n_q), CODEBOOK_SIZE, dtype=torch.long, device=device)
 
     if use_cache:
-        bos_tokens = torch.tensor([[bos]], dtype=torch.long, device=device)
-        logits, past_kvs = model(bos_tokens, past_kvs=[])
+        logits, past_kvs = model(bos_frame, past_kvs=[])      # [1, 1, n_q, vocab]
+        next_codes = _sample_frame(logits[:, -1], temperature, top_k, top_p)  # [1, n_q]
+        generated = [next_codes]
 
-        next_logits = logits[:, -1, :]
-        next_logits = apply_temperature(next_logits, temperature)
-        next_logits = apply_top_k(next_logits, top_k)
-        next_logits = apply_top_p(next_logits, top_p)
-        if temperature == 0:
-            next_token = next_logits.argmax(dim=-1, keepdim=True)
-        else:
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
+        for _ in range(n_frames - 1):
+            next_input = next_codes.unsqueeze(1)               # [1, 1, n_q]
+            logits, past_kvs = model(next_input, past_kvs=past_kvs)
+            next_codes = _sample_frame(logits[:, -1], temperature, top_k, top_p)
+            generated.append(next_codes)
 
-        generated = [bos_tokens, next_token]
+        out = torch.stack(generated, dim=1)                    # [1, n_frames, n_q]
+        return out[0].t().contiguous()                         # [n_q, n_frames]
 
-        for _ in range(n_tokens - 1):
-            logits, past_kvs = model(next_token, past_kvs=past_kvs)
-            next_logits = logits[:, -1, :]
-            next_logits = apply_temperature(next_logits, temperature)
-            next_logits = apply_top_k(next_logits, top_k)
-            next_logits = apply_top_p(next_logits, top_p)
-            if temperature == 0:
-                next_token = next_logits.argmax(dim=-1, keepdim=True)
-            else:
-                probs = F.softmax(next_logits, dim=-1)
-                next_token = torch.multinomial(probs, num_samples=1)
-            generated.append(next_token)
+    # Non-cached path: recompute the whole prefix every step.
+    seq = [bos_frame]
+    for _ in range(n_frames):
+        full = torch.cat(seq, dim=1)                          # [1, t+1, n_q]
+        logits = model(full)                                  # [1, t+1, n_q, vocab]
+        next_codes = _sample_frame(logits[:, -1], temperature, top_k, top_p)
+        seq.append(next_codes.unsqueeze(1))
 
-        return torch.cat(generated, dim=1)[0, 1:]
-
-    bos_tokens = torch.tensor([[bos]], dtype=torch.long, device=device)
-    for _ in range(n_tokens):
-        logits = model(bos_tokens)
-        next_logits = logits[:, -1, :]
-        next_logits = apply_temperature(next_logits, temperature)
-        next_logits = apply_top_k(next_logits, top_k)
-        next_logits = apply_top_p(next_logits, top_p)
-        if temperature == 0:
-            next_token = next_logits.argmax(dim=-1, keepdim=True)
-        else:
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-        bos_tokens = torch.cat([bos_tokens, next_token], dim=1)
-
-    return bos_tokens[0, 1:]
+    out = torch.cat(seq[1:], dim=1)                           # [1, n_frames, n_q]
+    return out[0].t().contiguous()                            # [n_q, n_frames]
 
 
 # ============================================================================
-#  Generate audio (codes -> waveform)
+#  Generate audio (codes → waveform)
 # ============================================================================
 def generate_audio(
     model: AudioLM,
@@ -187,13 +188,12 @@ def generate_audio(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     use_cache: bool = True,
 ) -> torch.Tensor:
-    frame_rate = 75
-    n_frames = int(seconds * frame_rate)
-    n_tokens = (n_frames + n_q - 1) * n_q
-    flat = sample(model, n_tokens, n_q, temperature, top_k, top_p, device, use_cache=use_cache)
-    delayed = unflatten_delayed(flat, n_q) 
-    codes = revert_delay_pattern(delayed, n_frames)
-    codes = codes.unsqueeze(0)       
+    n_frames = int(seconds * FRAME_RATE)
+    codes = sample(
+        model, n_frames, n_q=n_q, temperature=temperature,
+        top_k=top_k, top_p=top_p, device=device, use_cache=use_cache,
+    )  # [n_q, n_frames]
+    codes = codes.unsqueeze(0).clamp(0, CODEBOOK_SIZE - 1)   # [1, n_q, n_frames]
     wav = decode_audio(codes, sample_rate=24000, device=device)
     return wav
 

@@ -16,6 +16,8 @@ from src.model import AudioLM, ModelConfig
 
 def time_one_batch(B: int, T: int, N: int = 10) -> tuple[float, int] | None:
     """Time fwd+bwd in ms/step for given B. Returns (ms, vram_mb) or None on OOM."""
+    n_q = 4
+    pad = 1024
     try:
         torch.cuda.empty_cache()
         gc.collect()
@@ -23,10 +25,13 @@ def time_one_batch(B: int, T: int, N: int = 10) -> tuple[float, int] | None:
         m = AudioLM(ModelConfig()).to("cuda").train()
         cm = torch.compile(m)
         for _ in range(2):  # warmup (compile)
-            tok = torch.randint(0, 1024, (B, T), device="cuda")
-            l = cm(tok)[:, :-1, :]
+            tok = torch.randint(0, 1024, (B, T, n_q), device="cuda")
+            bos = torch.full((B, 1, n_q), pad, device="cuda", dtype=torch.long)
+            inp = torch.cat([bos, tok[:, :-1, :]], dim=1)
+            l = cm(inp)
             F.cross_entropy(l.reshape(-1, l.size(-1)),
-                            tok[:, 1:].reshape(-1)).backward()
+                            tok.reshape(-1),
+                            ignore_index=pad).backward()
             m.zero_grad(set_to_none=True)
         torch.cuda.synchronize()
         vram_mb = torch.cuda.memory_allocated() // (1024 * 1024)
@@ -36,10 +41,13 @@ def time_one_batch(B: int, T: int, N: int = 10) -> tuple[float, int] | None:
         torch.cuda.synchronize()
         s.record()
         for _ in range(N):
-            tok = torch.randint(0, 1024, (B, T), device="cuda")
-            l = cm(tok)[:, :-1, :]
+            tok = torch.randint(0, 1024, (B, T, n_q), device="cuda")
+            bos = torch.full((B, 1, n_q), pad, device="cuda", dtype=torch.long)
+            inp = torch.cat([bos, tok[:, :-1, :]], dim=1)
+            l = cm(inp)
             F.cross_entropy(l.reshape(-1, l.size(-1)),
-                            tok[:, 1:].reshape(-1)).backward()
+                            tok.reshape(-1),
+                            ignore_index=pad).backward()
             m.zero_grad(set_to_none=True)
         e.record()
         torch.cuda.synchronize()
@@ -57,16 +65,13 @@ def time_one_batch(B: int, T: int, N: int = 10) -> tuple[float, int] | None:
 
 
 def main() -> None:
-    # Free up TF32 path for any fp32 matmul (the bf16 autocast path already
-    # uses bf16, but enabling matmul precision 'high' also lets cudnn pick
-    # faster algorithms).
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
 
-    T = 3012
-    batches = [8, 10, 12, 14]
-    print(f"seq T={T}  (RTX 5080 Laptop, 60 SMs, 16 GB)")
+    T = 750                      # ~10 s @ 75 Hz; 4 codebooks (== FRAME_RATE * 10)
+    batches = [8, 16, 32, 64]
+    print(f"seq T={T}  (RTX 5080 Laptop, 60 SMs, 16 GB)  parallel-head n_q=4")
     print(f"{'B':>4} {'ms/step':>10} {'tok/s':>14} {'ms/tok':>10} "
           f"{'speedup vs 8':>14} {'VRAM (MB)':>12}")
     base_ms = None

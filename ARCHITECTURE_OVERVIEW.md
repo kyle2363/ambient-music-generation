@@ -15,17 +15,18 @@ a single consumer GPU (target: RTX 5080 16 GB, Blackwell). It is a two‑stage
 **unconditional** music generation pipeline:
 
 | Stage | Component | Trainable? | What it does |
-|---|---|---|---|
-| **A** | EnCodec 24 kHz mono codec | Frozen | Compresses PCM → discrete integer codes via Residual Vector Quantization (RVQ) |
+|---|---|---|---|---|
+| **A** | DAC 24 kHz mono codec | Frozen | Compresses PCM → discrete integer codes via Residual Vector Quantization (RVQ), n_q=9 |
 | **B** | GPT‑style Transformer decoder | Trained | Autoregressively predicts the next code token from the flat interleaved codebook stream |
-| — | EnCodec decoder | Frozen | Turns predicted codes back into a waveform |
+| — | DAC decoder | Frozen | Turns predicted codes back into a waveform |
 
-**~50M parameters**, trained with bf16 precision + `torch.compile` on one GPU.
+**~24M parameters** (GQA n_kv_heads=4, SwiGLU, RMSNorm, untied lm_head), trained
+with bf16 precision + `torch.compile` on one GPU.
 Generation is unconditional — no text, genre, or structural conditioning.
 
-The pipeline mimics every major MusicGen design decision: delay‑pattern
-flattening, shared vocabulary across codebooks, RoPE, pre‑LayerNorm, and KV‑cache
-autoregressive sampling.
+The pipeline implements MusicGen‑style design decisions: delay‑pattern
+flattening, shared vocabulary across codebooks, RoPE, pre‑RMSNorm,
+GQA (Grouped Query Attention), and KV‑cache autoregressive sampling.
 
 ---
 
@@ -93,7 +94,7 @@ autoregressive sampling.
 
 ---
 
-## 3. Stage A — EnCodec Tokenizer (Frozen)
+## 3. Stage A — DAC Tokenizer (Frozen)
 
 **Implementation:** `src/encode.py`
 
@@ -101,14 +102,13 @@ autoregressive sampling.
 
 | Setting | Value |
 |---|---|
-| Model | `EncodecModel.encodec_model_24khz()` |
+| Model | `dac.model.DAC` (24 kHz variant) |
 | Sample rate | 24 000 Hz |
 | Channels | Mono (mean‑mix left/right) |
 | Frame stride | 320 samples |
 | **Frame rate** | **75 Hz** (24 000 ÷ 320) |
 | Codebook entries | 1 024 per codebook (vocab id ∈ [0, 1023]) |
-| Bandwidth (QA mode) | 6.0 kbps → n_q = 8 codebooks |
-| **Bandwidth (LM mode)** | **3.0 kbps → n_q = 4 codebooks** |
+| **Quantizers (LM mode)** | **9** (`n_quantizers=9`, all codebooks) |
 
 ### 3.2 Residual Vector Quantization (RVQ)
 
@@ -122,33 +122,32 @@ code[1] = argmin_c ||(z - C0[c0]) - C1[c]|| ← refine residual
 
 - Codebook 0 carries the most perceptual energy (rough shape).
 - Higher codebooks refine finer detail (timbre, transients).
-- At n_q=4, the top four codebooks are used; the other four (noisiest and
-  hardest for the LM to predict) are dropped. This matches MusicGen‑small.
+- All 9 codebooks are used (no dropping), giving better reconstruction fidelity
+  than EnCodec-based MusicGen‑small which drops 4 of 8 codebooks.
 
 ### 3.3 Compression Ratio
 
 | Metric | Value |
 |---|---|
 | Raw PCM (16‑bit mono 24 kHz) | 384 kbps |
-| LM bandwidth (n_q=4) | 3.0 kbps |
-| **Compression ratio** | **~128× vs waveform** |
-| Token reduction | 240 000 samples → 3 012 codes → **~80× fewer steps** for the LM |
+| LM code rate (n_q=9 @ 75 Hz) | ~8 kbps |
+| **Compression ratio** | **~48× vs waveform** |
+| Token reduction | 240 000 samples → 6 822 codes → **~35× fewer steps** for the LM |
 
 ### 3.4 API Surface
 
 | Function | Signature | Purpose |
 |---|---|---|
 | `load_audio` | `(path, sr=24000, mono=True) → (Tensor[1,T], int)` | Load any format, resample, normalize |
-| `encode_audio` | `(wav, sr, device, bw=6.0) → Tensor[1, n_q, T_frames]` | EnCodec encode via `_get_model()` |
-| `decode_audio` | `(codes, sr=24000, device) → Tensor[1, T]` | EnCodec decode with `scale=None` |
+| `encode_audio` | `(wav, sr, device, bw=6.0) → Tensor[1, n_q, T_frames]` | DAC encode via `_get_model()` |
+| `decode_audio` | `(codes, sr=24000, device) → Tensor[1, T]` | DAC decode via `model.quantizer.from_codes` |
 | `save_audio` | `(wav, path, sr=24000)` | Write float32 PCM to `.wav` via `soundfile` |
-| `_get_model` | `(device) → nn.Module` | Lazy‑load + cache one EnCodecModel per device |
+| `_get_model` | `(device) → nn.Module` | Lazy‑load + cache one DAC model per device |
 
-### 3.5 License Caveat
+### 3.5 License
 
-EnCodec **code is MIT**, but **pretrained weights are CC‑BY‑NC 4.0** —
-research and learning use only. Commercial generation requires a different
-tokenizer or a license from Meta.
+DAC **code and pretrained weights are MIT licensed** (no CC‑NC
+restriction). Suitable for research, learning, and commercial use.
 
 ---
 
@@ -162,13 +161,16 @@ tokenizer or a license from Meta.
 @dataclass
 class ModelConfig:
     vocab_size:   int = 1025    # 1024 codes + 1 BOS/PAD token
-    n_codebooks:  int = 4       # matches EnCodec LM bandwidth (3 kbps)
+    n_codebooks:  int = 9       # all DAC codebooks
     d_model:      int = 512
     n_heads:      int = 8       # head_dim = 64
-    d_ff:         int = 2048    # 4× d_model
+    n_kv_heads:   int = 4       # GQA — 2:1 KV‑head:head ratio
+    n_layers:     int = 8
+    d_ff:         int = 2048    # SwiGLU hidden = int(2/3 × 2048) ≈ 1365
     dropout:      float = 0.1
-    max_seq_len:  int = 4096    # allows ~13.5 s at n_q=4
+    max_seq_len:  int = 8192    # allows ~10 s at n_q=9 (6822 tokens + margin)
     rope_theta:   float = 10000.0
+    tie_weights:  bool = False  # lm_head NOT tied to token embedding
 ```
 
 ### 4.2 Parameter Count
@@ -176,24 +178,26 @@ class ModelConfig:
 | Component | Shape | Params (approx) |
 |---|---|---|
 | Token embedding | `[1025, 512]` | 524 800 |
-| QKV projection (×8 layers) | `[512, 1536]` × 8 | 6 291 456 |
+| Q projection (×8 layers) | `[512, 512]` × 8 | 2 097 152 |
+| KV projection (×8 layers) | `[512, 2×4×64]=[512,512]` × 8 | 2 097 152 |
 | Output projection (×8) | `[512, 512]` × 8 | 2 097 152 |
-| Feed-forward FC1 (×8) | `[512, 2048]` × 8 | 8 388 608 |
-| Feed-forward FC2 (×8) | `[2048, 512]` × 8 | 8 388 608 |
-| LayerNorm (×17 = 16 block LN + 1 final) | `[512]` × 2 × 17 | 17 408 |
-| lm_head | `[512, 1025]` (untied, no bias) | 524 800 |
+| SwiGLU w1 (×8 layers) | `[512, 1365]` × 8 | 5 591 040 |
+| SwiGLU w3 (×8 layers) | `[512, 1365]` × 8 | 5 591 040 |
+| SwiGLU w2 (×8 layers) | `[1365, 512]` × 8 | 5 591 040 |
+| RMSNorm (×17 = 16 block + 1 final) | `[512]` × 17 | 8 704 |
+| lm_head (untied) | `[512, 1025]` | 524 800 |
 | Dropout | — | 0 |
-| **Total** | | **~50.2M** |
+| **Total** | | **~24.1M** |
 
 ### 4.3 Component Breakdown
 
 #### Token Embedding
 - `nn.Embedding(vocab_size=1025, d_model=512)`.
-- Token ids: 0–1023 = EnCodec codes; **1024 = BOS and PAD** (shared special token).
+- Token ids: 0–1023 = DAC codes; **1024 = BOS and PAD** (shared special token).
 
 #### Rotary Positional Embedding (RoPE)
-- `RotaryEmbedding(dim=head_dim=64, theta=10000.0, max_seq_len=4096)`.
-- Precomputes `cos_cached`, `sin_cached` buffers of shape `[4096, 32]`.
+- `RotaryEmbedding(dim=head_dim=64, theta=10000.0, max_seq_len=8192)`.
+- Precomputes `cos_cached`, `sin_cached` buffers of shape `[8192, 32]`.
 - Applied to **query and key only** in `CausalSelfAttention`, GPT‑NeoX‑style
   interleaved half‑rotation:
   ```
@@ -202,28 +206,32 @@ class ModelConfig:
   ```
 - RoPE enables clip‑length changes without retraining positional embeddings.
 
-#### CausalSelfAttention
-- **Fused QKV** projection: `nn.Linear(d_model, 3 * d_model, bias=False)`.
-- Reshapes `[B, T, 3*d]` → `[B, n_heads, T, 3*head_dim]`, splits into q, k, v.
+#### CausalSelfAttention (GQA)
+- **Separate Q and KV** projections:
+  - `q_proj`: `nn.Linear(d_model, d_model, bias=False)` — 8 query heads.
+  - `kv_proj`: `nn.Linear(d_model, 2 * n_kv_heads * head_dim, bias=False)` —
+    4 key/value heads (n_kv_heads=4), each head_dim=64.
+- Reshapes q `[B, T, d]` → `[B, n_heads, T, head_dim]`, k/v → `[B, n_kv_heads, T, head_dim]`.
 - Applies RoPE to q and k.
+- **KV head expansion**: `k.repeat_interleave(n_rep=2, dim=1)` to match 8 query heads.
 - Attention via **`F.scaled_dot_product_attention`** (Flash Attention path):
   - Full forward: `is_causal=True`.
   - KV‑cache path: concatenates past `(k, v)` with current, `is_causal=False`.
 - Separate `attn_drop` and `resid_drop` `nn.Dropout` layers.
 - Effective dropout_p = `self.attn_drop.p` if training, else `0.0`.
 
-#### FeedForward
-- 2‑layer MLP: `Linear(d_model, d_ff) → GELU → Dropout → Linear(d_ff, d_model) → Dropout`.
-- `d_ff = 2048` (4× expansion).
+#### FeedForward (SwiGLU)
+- SwiGLU gated MLP: `Linear(d_model, hidden) × 2 (w1, w3) → act(w1(x)) * w3(x) → Linear(hidden, d_model) (w2)`.
+- `hidden = int(2/3 * d_ff) = 1365` (SwiGLU standard: 2/3 of the vanilla FF dim).
+- Activation: `F.silu` (Sigmoid Linear Unit).
 
 #### TransformerBlock
-- **Pre‑LayerNorm** residual: `x = x + attn(ln1(x))` → `x = x + ff(ln2(x))`.
-- Pre‑LN chosen for training stability with small models trained from scratch.
+- **Pre‑RMSNorm** residual: `x = x + attn(rmsnorm1(x))` → `x = x + ff(rmsnorm2(x))`.
+- RMSNorm: `x * rms(x).rsqrt() * weight`, no bias or mean-centering.
 
 #### lm_head
 - `nn.Linear(d_model, vocab_size, bias=False)`.
-- **Weights not tied** to the token embedding (a comment in code suggests
-  trying tied weights as a future experiment).
+- **Untied** — weights independent of the token embedding.
 
 ### 4.4 Forward Pass (AudioLM.forward)
 
@@ -233,22 +241,24 @@ def forward(tokens, past_kvs=None):
     # past_kvs: optional list of per‑block (k, v) tuples for KV‑cache
 
     if past_kvs is None:
-        # Full forward
-        cos, sin = rope(T)                 # slice to seq_len
+        # Full forward (training)
+        cos, sin = rope(T)
         x = drop(token_emb(tokens))
-        for block in blocks:               # 8 × TransformerBlock, collect KV
-            x = block(x, cos, sin)
-        logits = lm_head(ln_f(x))          # [B, T, vocab_size]
+        for block in blocks:
+            x, _ = block(x, cos, sin, past_kv=None)
+        logits = lm_head(ln_f(x))
         return logits
 
     else:
-        # KV‑cache path: process only new tokens
-        past_len = past_kvs[0][0].size(2)  # existing KV length
-        cos, sin = rope(past_len : past_len + T_new)
+        # KV‑cache path (generation)
+        past_len = 0 if past_kvs[0] is None else past_kvs[0][0].size(2)
+        T_new = tokens.size(1)
+        cos, sin = rope(past_len + T_new)[past_len:]
         x = drop(token_emb(tokens))
         present_kvs = []
         for i, block in enumerate(blocks):
-            x, kv = block(x, cos, sin, past_kvs[i])
+            pk = past_kvs[i] if i < len(past_kvs) else None
+            x, kv = block(x, cos, sin, past_kv=pk)
             present_kvs.append(kv)
         logits = lm_head(ln_f(x))
         return logits, present_kvs
@@ -278,9 +288,10 @@ The caller is responsible for shifting `logits[:, :-1, :]` vs
 
 ### 5.1 Why a delay pattern?
 
-EnCodec produces `n_q` codes per timestep. A naive flatten would interleave
-them trivially, but Meta found that a staggered (delayed) arrangement better
-captures codebook hierarchies and improves prediction quality. MusicGen uses it.
+DAC / EnCodec produces `n_q` codes per timestep. A naive flatten would
+interleave them trivially, but Meta found that a staggered (delayed)
+arrangement better captures codebook hierarchies and improves prediction
+quality. MusicGen uses it, and we follow the same approach.
 
 ### 5.2 Strategy A — Column‑Major Interleave (the chosen approach)
 
@@ -313,14 +324,14 @@ codebook identity from **position modulo n_q**.
 | `flatten_delayed(delayed)` | `[n_q, T']` | `[T' * n_q]` | Transpose then reshape → column‑major flat stream |
 | `unflatten_delayed(flat, n_q)` | `[T' * n_q]` | `[n_q, T']` | Exact inverse of flatten |
 
-### 5.4 Concrete Sequence Lengths (n_q=4)
+### 5.4 Concrete Sequence Lengths (n_q=9)
 
 | Clip length | Frames | Delayed T' | Flat tokens | +BOS | Notes |
 |---|---|---|---|---|---|
-| 5 s | 375 | 378 | 1 512 | 1 513 | |
-| **10 s** | **750** | **753** | **3 012** | **3 013** | **Target sequence** |
-| 13 s | 975 | 978 | 3 912 | 3 913 | Near max_seq_len=4096 |
-| 30 s | 2 250 | 2 253 | 9 012 | 9 013 | Needs chunked attention; exceeds default config |
+| 5 s | 375 | 383 | 3 447 | 3 448 | |
+| **10 s** | **750** | **758** | **6 822** | **6 823** | **Target (max_seq_len=8192)** |
+| 12 s | 900 | 908 | 8 172 | 8 173 | Near max_seq_len=8192 |
+| 13 s | 975 | 983 | 8 847 | 8 848 | Exceeds max_seq_len=8192 |
 
 ---
 
@@ -344,15 +355,17 @@ For each track:
 1. Load and resample to 24 kHz mono.
 2. Generate `CLIPS_PER_SONG = 8` evenly‑spaced 10‑second offsets via `torch.linspace`.
 3. For each offset: slice `CLIP_SECONDS = 10.0` s (240 000 samples); skip if < 5 s.
-4. Encode with **LM_BANDWIDTH = 3.0 kbps → n_q = 4**: `encode_audio(clip, sr, bandwidth=3.0)`.
-5. Squeeze batch dim → `[n_q, T_frames]` int64; save as `{md5_hash[:16]}_c{idx:02d}.pt`.
+4. Encode with **DAC `n_quantizers=9`**: `encode_audio(clip, sr, n_quantizers=9)`.
+5. Squeeze batch dim → `[n_q=9, T_frames]` int64; save as `{md5_hash[:16]}_c{idx:02d}.pt`.
+6. If augmentation is enabled (`--augment 3`), generate 3 augmented copies per
+   clip (pitch shift + time stretch + EQ) using `src/augment.py`.
 
 | Result | Value |
 |---|---|
 | Cache directory | `data/encoded_cache/` |
-| **Cached files** | **1 680** (= 210 × 8) |
-| Per‑file shape | `[4, ~753]` int64 |
-| Per‑file size | ~24 KB |
+| **Cached files** | **~18 900** (= 210 × 8 × (1 + 3 aug)) |
+| Per‑file shape | `[9, 750]` int64 |
+| Per‑file size | ~54 KB |
 
 Edge cases:
 - Tracks **5–10 s**: padded with zeros to one clip.
@@ -373,10 +386,10 @@ At construction time, the dataset:
 4. Stores only `self.flats` (list of `Tensor[flat_len]`), discards raw codes.
 
 | Property | Value |
-|---|---|
-| Train/val split | Last `val_size=12` cached clips held out |
-| In‑memory per‑clip | `[3013]` int64 tensor (~24 KB) |
-| Total memory footprint | ~40 MB (1 680 × 24 KB) |
+|---|---|---|
+| Train/val split | Song‑aware holdout (`val_size` clips from held‑out songs), deterministic by seed |
+| In‑memory per‑clip | `[6823]` int64 tensor (~54 KB) |
+| Total memory footprint | ~1 GB (~18 900 × 54 KB) |
 
 ### 6.4 Collate Function
 
@@ -421,10 +434,6 @@ class TrainConfig:
     resume:        str   = None
 ```
 
-> ⚠️ **Noted discrepancy:** `TrainConfig` defaults `batch_size=16, grad_accum=2`
-> (effective 32), but the `_cli()` argparse sets `--batch_size 8, --grad_accum 4`
-> (effective 32). Bench scripts use batch 8 + accum 2 (effective 16). The
-> architecture is invariant to this setting; the user chooses at launch.
 
 ### 7.2 Optimizer & Schedule
 
@@ -687,23 +696,25 @@ Tests verify correctness of architecture, not generation quality.
 | Parameter | Value | Source |
 |---|---|---|
 | vocab_size | 1 025 | `src/model.py:ModelConfig` |
-| n_codebooks (constraint) | 4 | `src/model.py:ModelConfig` |
+| n_codebooks (constraint) | 9 | `src/model.py:ModelConfig` |
 | d_model | 512 | `src/model.py:ModelConfig` |
 | n_heads | 8 | `src/model.py:ModelConfig` |
+| n_kv_heads | 4 | `src/model.py:ModelConfig` — GQA |
 | head_dim | 64 | `d_model ÷ n_heads` |
-| n_layers | 8 | Hardcoded `[TransformerBlock(...) for _ in range(8)]` |
-| d_ff | 2 048 | `src/model.py:ModelConfig` |
+| n_layers | 8 | `[TransformerBlock(...) for _ in range(8)]` |
+| d_ff | 2 048 | `src/model.py:ModelConfig` (SwiGLU hidden = 1365) |
 | dropout | 0.1 | `src/model.py:ModelConfig` |
-| max_seq_len | 4 096 | `src/model.py:ModelConfig` |
+| max_seq_len | 8 192 | `src/model.py:ModelConfig` |
 | rope_theta | 10 000.0 | `src/model.py:ModelConfig` |
-| Activation | GELU | `src/model.py:FeedForward` |
-| Normalization | Pre‑LayerNorm | `src/model.py:TransformerBlock` |
-| QKV projection | Fused, bias=False | `src/model.py:CausalSelfAttention` |
+| Activation | SwiGLU (`F.silu` gated) | `src/model.py:FeedForward` |
+| Normalization | Pre‑RMSNorm | `src/model.py:TransformerBlock` |
+| Q/KV projections | Separate q_proj + kv_proj, bias=False | `src/model.py:CausalSelfAttention` |
+| KV head expansion | `repeat_interleave(n_rep, dim=1)` | `src/model.py:CausalSelfAttention.forward` |
 | Attention | `F.scaled_dot_product_attention` (Flash) | `src/model.py:CausalSelfAttention.forward` |
 | RoPE application | q and k only, GPT‑NeoX interleave | `src/model.py:RotaryEmbedding.apply_rope` |
-| lm_head weight tie | **No** (untied) | `src/model.py:AudioLM.__init__` |
+| lm_head weight tie | **No** (untied) | `src/model.py:AudioLM.__init__` (config toggle) |
 | Label smoothing | 0.1 (in loss) | `src/model.py:lm_loss` |
-| **~Parameter count** | **~50.2M** | `AudioLM.num_params()` |
+| **~Parameter count** | **~24.1M** | `AudioLM.num_params()` |
 
 ### 12.3 Training
 
@@ -738,7 +749,7 @@ Tests verify correctness of architecture, not generation quality.
 | temperature | 1.0 (0.0 = greedy) | `src/generate.py:sample` |
 | top_k | 0 (disabled) | `src/generate.py:sample` |
 | top_p | 0.9 (nucleus) | `src/generate.py:sample` |
-| n_q | 4 | `src/generate.py:generate_audio` |
+| n_q (default) | LM_N_CODEBOOKS (9) | `src/generate.py:generate_audio` / `src.generate:sample` |
 | use_cache | True (KV‑cache) | `src/generate.py:sample` |
 
 ### 12.5 Dataset
@@ -748,9 +759,9 @@ Tests verify correctness of architecture, not generation quality.
 | CLIP_SECONDS | 10.0 | `src/dataset.py` |
 | CLIP_SAMPLES | 240 000 | `src/dataset.py` |
 | CLIPS_PER_SONG | 8 | `src/dataset.py` |
-| LM_BANDWIDTH | 3.0 kbps | `src/dataset.py` |
-| Source tracks | 210 | `instrumentals/` |
-| Cached clips | 1 680 | `data/encoded_cache/` |
+| LM_N_CODEBOOKS | 9 | `src/encode.py` |
+| Source tracks | ~210 | `instrumentals/` |
+| Cached clips | ~18 900 (with augment) | `data/encoded_cache/` |
 
 ---
 
@@ -758,18 +769,17 @@ Tests verify correctness of architecture, not generation quality.
 
 ### Strengths
 
-- **Faithful MusicGen‑small mirror.** The delay‑pattern interleave, shared
-  codebook vocabulary, RoPE, pre‑LN, and EnCodec integration all match the
-  published design. A working, inspectable miniature of a SOTA architecture.
-- **Efficient I/O.** Full dataset lives in memory (~40 MB) with delay‑pattern
+- **Modern MusicGen‑inspired design.** Delay‑pattern interleave, shared
+  codebook vocabulary, RoPE, pre‑RMSNorm, GQA, SwiGLU, and DAC integration.
+  A working miniature of a SOTA architecture.
+- **Efficient I/O.** Full dataset pre‑flattened in memory with delay‑pattern
   and BOS applied once at construction. No on‑the‑fly encoding or flattening
   during training.
 - **Production‑style training ergonomics.** EMA with saved+restorable weights,
   step‑based resume (handles `_orig_mod` compiled prefixes), periodic
   checkpointing + val evaluation + sample generation, CSV logging.
-- **Modern GPU path.** Fused QKV + `F.scaled_dot_product_attention` (Flash
-  path) + bf16 autocast + `torch.compile(mode="default")` + TF32 matmul
-  in benchmarks.
+- **Modern GPU path.** GQA (separate Q/KV) + `F.scaled_dot_product_attention`
+  (Flash path) + bf16 autocast + `torch.compile(mode="default")`.
 - **Sampling correctness.** KV‑cache generation produces bit‑identical results
   to re‑feeding the full sequence (verified at T=0 in test suite). No silent
   cache drift.
@@ -782,19 +792,17 @@ Tests verify correctness of architecture, not generation quality.
   model learns an aggregate distribution over 210 instrumentals. Outputs are
   random draws from that distribution — controllable only via temperature,
   top‑k, top‑p.
-- **n_q = 4 (3 kbps).** The four highest‑fidelity codebooks (which encode
-  fine transients, harmonics, and subtle timbre) are dropped. Expect
-  noticeable compression artifacts (metallic/watery texture) in generated
-  audio. This is the same tradeoff made by MusicGen‑small.
-- **Limited dataset diversity.** 210 NCS/TheFatRat‑style electronic
+- **n_q = 9 (all codebooks).** All 9 DAC codebooks are used, giving higher
+  fidelity than MusicGen‑small (which drops 4 of 8 EnCodec codebooks). At
+  ~8 kbps vs 3 kbps, compression artifacts are noticeably reduced.
+- **Limited dataset diversity.** ~210 NCS/TheFatRat‑style electronic
   instrumentals across 4 genre buckets. The model may struggle with styles,
   instruments, or harmonic vocabulary outside this narrow cluster.
-- **Context window ceiling.** `max_seq_len=4096` caps generation at ~13.6
-  seconds. No chunked/sliding window attention is implemented. For longer
-  pieces, this would need architectural changes.
-- **Untied lm_head.** Weights are untied from the token embedding. Tying
-  (common in smaller models) is noted as a future experiment but not yet
-  evaluated.
+- **Context window ceiling.** `max_seq_len=8192` caps 10‑second clips at
+  6822 tokens, leaving healthy headroom. 12‑second clips (8172 tokens)
+  are within reach. Longer pieces need chunked/sliding window attention.
+- **Untied lm_head.** Weights are untied from the token embedding (controlled
+  by `tie_weights` toggle in config).
 - **GUI config brittleness.** `load_checkpoint` always builds
   `AudioLM(ModelConfig())` regardless of what `ckpt["config"]` contains.
   Fine while all checkpoints share the same architecture; would silently
@@ -817,12 +825,13 @@ Tests verify correctness of architecture, not generation quality.
 
 | File | Lines | Role |
 |---|---|---|
-| `src/encode.py` | ~200 | Stage A: EnCodec load/encode/decode/save wrapper |
+| `src/encode.py` | ~170 | Stage A: DAC load/encode/decode/save wrapper |
+| `src/augment.py` | 93 | Waveform augmentation (pitch shift, time stretch, EQ) |
 | `src/delay_pattern.py` | 201 | Delay pattern apply/revert/flatten/unflatten |
-| `src/model.py` | 468 | Stage B: Transformer LM (RotaryEmbedding, CausalSelfAttention, FeedForward, TransformerBlock, AudioLM) |
-| `src/dataset.py` | 270 | AudioCodeDataset: precompute cache + in‑memory flat tensors + collate |
+| `src/model.py` | 249 | Stage B: Transformer LM (RMSNorm, RotaryEmbedding, CausalSelfAttention GQA, FeedForward SwiGLU, TransformerBlock, AudioLM) |
+| `src/dataset.py` | ~310 | AudioCodeDataset: precompute cache + in‑memory flat tensors + collate |
 | `src/train.py` | 471 | Training loop: AdamW, cosine LR, EMA, compile, resume, checkpointing |
-| `src/generate.py` | 272 | Autoregressive sampling + EnCodec decode to waveform |
+| `src/generate.py` | 271 | Autoregressive sampling + DAC decode to waveform |
 | `src/gui/app.py` | 198 | Gradio UI layout + callbacks |
 | `src/gui/inference.py` | 82 | Checkpoint loading, model cache, generation dispatch |
 | `src/gui/audio_io.py` | 18 | tensor↔numpy + save_wav helpers |

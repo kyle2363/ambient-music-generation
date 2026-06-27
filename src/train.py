@@ -21,9 +21,9 @@ Training recipe (from architecture.md):
     - Max seq len ~2048 (fits 10s clips at n_q=4)
 
 Run training:
-    .\\.venv\\Scripts\\python.exe -m src.train --batch_size 8 --grad_accum 4 --max_steps 8450
+    .\\.venv\\Scripts\\python.exe -m src.train --batch_size 8 --grad_accum 4 --max_steps 4000
 
-    .\.venv\Scripts\python.exe -m src.train --resume checkpoints\lm_best.pt --max_steps 25000
+    .\\.venv\\Scripts\\python.exe -m src.train --resume checkpoints\\lm_step6000.pt --max_steps 20000
 
 Run the test:
     .\\.venv\\Scripts\\python.exe -m pytest tests/test_train.py -s
@@ -35,6 +35,7 @@ from __future__ import annotations
 import csv
 import math
 import time
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,6 +54,11 @@ from .dataset import (
 )
 from .encode import CODEBOOK_SIZE, SAMPLE_RATE, save_audio
 from .generate import generate_audio
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+from plot_training import plot_training  # noqa: E402
 
 
 # ============================================================================
@@ -80,6 +86,7 @@ class TrainConfig:
     eval_seconds: float = 3.0
     log_csv: str | None = "checkpoints/training_log.csv"
     resume: str | None = None
+    no_compile: bool = False
 
 
 # ============================================================================
@@ -123,42 +130,26 @@ def train_step(
     pad_token: int,
     label_smooth: float,
 ) -> torch.Tensor:
-    """Run a single forward + backward pass. Returns the loss scalar.
+    """Run a single forward + backward pass.
 
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. tokens, mask are on GPU. tokens: [B, T], mask: [B, T].
-    2. Build targets for next-token prediction:
-         targets = tokens.clone()
-         targets[:, :-1] = tokens[:, 1:]      # shift left
-         targets[:, -1] = pad_token           # last position predicts pad (ignore)
-         targets[~mask] = pad_token           # ignore pad positions in loss
-       (pad_token is the ignore_index in cross_entropy.)
-    3. Forward:
-         logits = model(tokens)               # [B, T, vocab]
-    4. Loss (use lm_loss from model.py, or inline):
-         loss = F.cross_entropy(
-             logits.reshape(-1, logits.size(-1)),
-             targets.reshape(-1),
-             ignore_index=pad_token,
-             label_smoothing=label_smooth,
-         )
-    5. loss.backward()   # accumulate gradients
-    6. Return loss.detach() for logging.
+    tokens : [B, T, n_q] long  — parallel codebook frame codes (no flatten).
+    mask   : [B, T] bool       — True at valid (non-pad) frames.
+    pad_token: int             — id used for BOS and padding (typically 1024).
 
-    Note: The caller handles gradient scaling (if bf16), gradient clipping,
-    and the optimizer step. This function only does forward+backward so it
-    composes cleanly with gradient accumulation.
+    The model is fed a shifted input (BOS frame, then frames 0..T-2) and must
+    predict the all-codebook target at each frame position (next-frame
+    prediction across n_q codebooks in parallel).
     """
-    # Next-token prediction via shifted views — no full-tensor clone.
-    # logits[:, t] predicts tokens[:, t+1]; pad positions are masked to
-    # pad_token so cross_entropy ignores them via ignore_index.
-    logits = model(tokens)[:, :-1, :]
-    target_mask = mask[:, 1:]
-    # masked_fill (non-inplace) returns a NEW tensor so we don't mutate the
-    # tokens view that autograd needs for the embedding backward.
-    targets = tokens[:, 1:].masked_fill(~target_mask, pad_token)
+    B, T, n_q = tokens.shape
+
+    bos_frame = torch.full(
+        (B, 1, n_q), pad_token, dtype=tokens.dtype, device=tokens.device
+    )
+    # Input frame t is codes[t-1] (with t=0 being BOS); predict codes[t].
+    input_tokens = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)  # [B, T, n_q]
+
+    logits = model(input_tokens)                     # [B, T, n_q, vocab]
+    targets = tokens.masked_fill(~mask.unsqueeze(-1), pad_token)  # [B, T, n_q]
 
     loss = F.cross_entropy(
         logits.reshape(-1, logits.size(-1)),
@@ -272,14 +263,15 @@ def train(config: TrainConfig) -> None:
         best_val_loss = ckpt.get("val_loss", float("inf"))
         print(f"resumed from {config.resume} at step {resume_step} (val_loss={best_val_loss:.4f})")
 
-    # mode="default" compiles via TorchDynamo inductor for ~2x speedup without
-    # CUDA graphs, which avoids shape-sensitive captures that break when the
-    # sequence length changes (e.g. BOS prepend or variable-length batches).
-    # "reduce-overhead" would be faster but fails on shape mismatch resume.
-    model = torch.compile(raw_model, mode="default") if device == "cuda" else raw_model
+    model = raw_model
+    if device == "cuda" and not config.no_compile:
+        # mode="default" compiles via TorchDynamo inductor for ~2x speedup.
+        # First forward call triggers compilation (can take minutes on Windows).
+        # Use --no-compile to skip this if compilation hangs or is too slow.
+        model = torch.compile(raw_model, mode="default")
     print(f"Model params: {raw_model.num_params()/1e6:.1f}M")
     if device == "cuda":
-        print("torch.compile enabled")
+        print("torch.compile " + ("enabled" if not config.no_compile else "disabled (--no-compile)"))
 
     train_ds = AudioCodeDataset(CACHE_DIR, subset="train", val_size=config.val_size)
     val_ds = AudioCodeDataset(CACHE_DIR, subset="val", val_size=config.val_size)
@@ -382,10 +374,18 @@ def train(config: TrainConfig) -> None:
             for val_tokens, val_mask in val_loader:
                 val_tokens = val_tokens.to(device)
                 val_mask = val_mask.to(device)
+                B, T, n_q = val_tokens.shape
+                bos_frame = torch.full(
+                    (B, 1, n_q), CODEBOOK_SIZE,
+                    dtype=val_tokens.dtype, device=device,
+                )
+                input_tokens = torch.cat([bos_frame, val_tokens[:, :-1, :]], dim=1)
                 with torch.no_grad():
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
-                        logits = eval_model(val_tokens)[:, :-1, :]
-                        targets = val_tokens[:, 1:].masked_fill(~val_mask[:, 1:], CODEBOOK_SIZE)
+                        logits = eval_model(input_tokens)
+                        targets = val_tokens.masked_fill(
+                            ~val_mask.unsqueeze(-1), CODEBOOK_SIZE
+                        )
                         vloss = F.cross_entropy(
                             logits.reshape(-1, logits.size(-1)),
                             targets.reshape(-1),
@@ -405,6 +405,9 @@ def train(config: TrainConfig) -> None:
                     if is_new:
                         w.writerow(["step", "val_loss"])
                     w.writerow([step, f"{val_loss:.4f}"])
+
+            plot_path = Path(config.out_dir) / "training_plot.png"
+            plot_training(csv_path=config.log_csv, output_path=str(plot_path))
 
             if config.eval_generate:
                 try:
@@ -463,6 +466,8 @@ def _cli() -> None:
     parser.add_argument("--out_dir", type=str, default="checkpoints")
     parser.add_argument("--resume", type=str, default=None,
                         help="Resume from a checkpoint file")
+    parser.add_argument("--no-compile", action="store_true",
+                        help="Disable torch.compile (use eager mode)")
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -472,6 +477,7 @@ def _cli() -> None:
         lr=args.lr,
         out_dir=args.out_dir,
         resume=args.resume,
+        no_compile=args.no_compile,
     )
     train(config)
 

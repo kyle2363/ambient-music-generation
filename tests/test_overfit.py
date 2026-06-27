@@ -24,28 +24,33 @@ def _tiny_config() -> ModelConfig:
     )
 
 
-def _synthetic_flat(seq_len: int = 96, seed: int = 42) -> torch.Tensor:
+def _synthetic_flat(seq_len: int = 96, n_q: int = 4, seed: int = 42) -> torch.Tensor:
+    """Return a synthetic parallel codes tensor [seq_len, n_q]."""
     torch.manual_seed(seed)
-    return torch.randint(0, 1024, (seq_len,), dtype=torch.long)
+    return torch.randint(0, 1024, (seq_len, n_q), dtype=torch.long)
 
 
 def test_overfit_loss_decreases():
     """Loss on a single synthetic sequence should drop substantially."""
     device = "cpu"
     seq_len = 96
-    flat = _synthetic_flat(seq_len)
+    n_q = 4
+    flat = _synthetic_flat(seq_len, n_q)
     model = AudioLM(_tiny_config()).to(device)
 
-    tokens = flat.unsqueeze(0).to(device)
+    tokens = flat.unsqueeze(0).to(device)         # [1, T, n_q]
     pad_token = CODEBOOK_SIZE
+    bos_frame = torch.full((1, 1, n_q), pad_token,
+                           dtype=tokens.dtype, device=device)
 
     # Baseline loss from random init
     model.eval()
     with torch.no_grad():
-        logits_init = model(tokens)[:, :-1, :]
+        inp = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
+        logits_init = model(inp)
         loss_init = F.cross_entropy(
             logits_init.reshape(-1, logits_init.size(-1)),
-            tokens[:, 1:].reshape(-1),
+            tokens.reshape(-1),
             ignore_index=pad_token,
             label_smoothing=0.0,
         ).item()
@@ -54,10 +59,11 @@ def test_overfit_loss_decreases():
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.0)
     model.train()
     for step in range(1500):
-        logits = model(tokens)[:, :-1, :]
+        inp = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
+        logits = model(inp)
         loss = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
-            tokens[:, 1:].reshape(-1),
+            tokens.reshape(-1),
             ignore_index=pad_token,
             label_smoothing=0.0,
         )
@@ -66,7 +72,6 @@ def test_overfit_loss_decreases():
         optimizer.step()
 
     final_loss = loss.item()
-    # Should drop significantly — at least 10x from random baseline (~ln(1025) ≈ 6.9)
     assert final_loss < loss_init * 0.1, (
         f"loss barely decreased: {loss_init:.2f} -> {final_loss:.3f}"
     )
@@ -76,7 +81,8 @@ def test_overfit_primed_generation_matches():
     """After overfitting, primed greedy generation should match ground truth."""
     device = "cpu"
     seq_len = 96
-    flat = _synthetic_flat(seq_len)
+    n_q = 4
+    flat = _synthetic_flat(seq_len, n_q)
     model = AudioLM(_tiny_config()).to(device)
 
     overfit_train(model, flat, lr=1e-3, max_steps=1500, target_loss=0.001,
@@ -85,11 +91,12 @@ def test_overfit_primed_generation_matches():
     model.eval()
     prefix_len = seq_len // 2
     gen_len = seq_len - prefix_len
-    prefix = flat[:prefix_len].to(device)
-    ground_truth = flat[prefix_len:].to(device)
+    prefix = flat[:prefix_len].to(device)        # [prefix_len, n_q]
+    ground_truth = flat[prefix_len:].to(device)  # [gen_len, n_q]
 
     gen = primed_greedy_generate(model, prefix, gen_len, use_cache=True, device=device)
-    match = (gen == ground_truth).sum().item()
+    # Match percentage = fraction of frames where all n_q codes match.
+    match = (gen == ground_truth).all(dim=-1).sum().item()
     pct = 100.0 * match / gen_len
 
     assert pct > 70.0, (
@@ -101,7 +108,8 @@ def test_overfit_kv_cache_equivalence():
     """KV-cache and non-cached generation produce identical tokens."""
     device = "cpu"
     seq_len = 64
-    flat = _synthetic_flat(seq_len)
+    n_q = 4
+    flat = _synthetic_flat(seq_len, n_q)
     model = AudioLM(_tiny_config()).to(device)
 
     overfit_train(model, flat, lr=1e-3, max_steps=1500, target_loss=0.01,
@@ -116,16 +124,16 @@ def test_overfit_kv_cache_equivalence():
     gen_uncached = primed_greedy_generate(model, prefix, gen_len, use_cache=False, device=device)
 
     assert torch.equal(gen_cached, gen_uncached), (
-        f"KV-cache divergence at position "
-        f"{(gen_cached != gen_uncached).nonzero(as_tuple=True)[0][0].item()}"
+        f"KV-cache divergence: shapes {gen_cached.shape} vs {gen_uncached.shape}"
     )
 
 
 def test_overfit_generation_shape():
-    """Primed generation returns correct number of tokens."""
+    """Primed generation returns correct number of frames."""
     device = "cpu"
     seq_len = 64
-    flat = _synthetic_flat(seq_len)
+    n_q = 4
+    flat = _synthetic_flat(seq_len, n_q)
     model = AudioLM(_tiny_config()).to(device)
 
     overfit_train(model, flat, lr=1e-3, max_steps=500, target_loss=0.1,
@@ -136,7 +144,7 @@ def test_overfit_generation_shape():
     prefix = flat[:prefix_len].to(device)
 
     gen = primed_greedy_generate(model, prefix, gen_len, use_cache=True, device=device)
-    assert gen.shape == (gen_len,), f"expected ({gen_len},), got {gen.shape}"
+    assert gen.shape == (gen_len, n_q), f"expected ({gen_len}, {n_q}), got {gen.shape}"
     assert gen.dtype == torch.long
 
 

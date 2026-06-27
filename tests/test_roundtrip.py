@@ -34,6 +34,7 @@ import torch
 
 from src.encode import (
     SAMPLE_RATE,
+    LM_N_CODEBOOKS,
     decode_audio,
     encode_audio,
     load_audio,
@@ -90,11 +91,11 @@ def test_load_audio_missing_file_raises():
 def test_encode_audio_shape_and_dtype():
     wav = _make_tone(seconds=2.0)               # 2 s -> 48000 samples
     codes = encode_audio(wav, sample_rate=SAMPLE_RATE, device="cpu")
-    # Expected: [1, n_q=8, T_frames]. 2 s @ 75 Hz -> ~150 frames (±1 pad).
+    # Expected: [1, n_q=LM_N_CODEBOOKS, T_frames]. 2 s @ 75 Hz -> ~150 frames (±1 pad).
     assert codes.ndim == 3, f"expected 3-D codes, got shape {tuple(codes.shape)}"
     assert codes.shape[0] == 1, f"expected batch dim 1, got {codes.shape[0]}"
     n_q = codes.shape[1]
-    assert n_q == 8, f"expected n_q=8 at bandwidth 6kbps, got {n_q}"
+    assert n_q == LM_N_CODEBOOKS, f"expected n_q={LM_N_CODEBOOKS}, got {n_q}"
     frames = codes.shape[2]
     # 2 s should give 150 frames; allow ±5 for encoder padding.
     assert 145 <= frames <= 155, f"frame count {frames} not near 150"

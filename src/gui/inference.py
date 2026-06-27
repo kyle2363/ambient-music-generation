@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from ..model import AudioLM, ModelConfig
+from ..encode import FRAME_RATE
 from ..generate import generate_audio
 from ..train import TrainConfig
 
@@ -57,13 +58,12 @@ def run_generate(
     device: str = "cpu",
 ) -> np.ndarray:
     n_q = model.config.n_codebooks
-    n_frames = int(seconds * 75)
-    n_tokens = (n_frames + n_q - 1) * n_q
-    if n_tokens > model.config.max_seq_len:
-        max_s = (model.config.max_seq_len) / (75 * n_q)
+    n_frames = int(seconds * FRAME_RATE)
+    if n_frames > model.config.max_seq_len:
+        max_s = model.config.max_seq_len / FRAME_RATE
         raise ValueError(
             f"Requested {seconds:.1f}s exceeds model context "
-            f"({model.config.max_seq_len} tokens, ~{max_s:.1f}s max)."
+            f"({model.config.max_seq_len} frames, ~{max_s:.1f}s max)."
         )
 
     if seed is not None:

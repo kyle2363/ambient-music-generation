@@ -47,7 +47,7 @@ from .encode import (
     load_audio,
 )
 from .encode import LM_N_CODEBOOKS
-from .delay_pattern import apply_delay_pattern, flatten_delayed
+from .delay_pattern import apply_delay_pattern, flatten_delayed  # noqa: F401  (kept for tools/round-trip scripts)
 
 
 # ============================================================================
@@ -55,11 +55,11 @@ from .delay_pattern import apply_delay_pattern, flatten_delayed
 # ============================================================================
 AUDIO_DIR: str = "instrumentals"          # root of the mp3 collection
 CACHE_DIR: str = "data/encoded_cache"     # where precomputed .pt files live
-CLIP_SECONDS: float = 12.0                # training clip length
+CLIP_SECONDS: float = 10.0                # training clip length
 CLIP_SAMPLES: int = int(SAMPLE_RATE * CLIP_SECONDS)   # 240000
-CLIPS_PER_SONG: int = 8                  # number of random/evenly-spaced clips per song
-# LM uses n_q=4 (not 8) to match MusicGen-small and halve sequence cost.
-LM_BANDWIDTH: float = 3.0  # 3 kbps -> n_q=4 codebooks on the 24kHz EnCodec model
+CLIPS_PER_SONG: int = 8                  # number of evenly-spaced clips per song
+# DAC 24kHz LM mode: n_q=9 codebooks, all at 24 kHz / 75 fps
+LM_BANDWIDTH: float = 6.0  # placeholder; DAC ignores bandwidth, n_q is fixed by LM_N_CODEBOOKS
 
 
 # ============================================================================
@@ -71,6 +71,7 @@ def precompute_cache(
     bandwidth: float = LM_BANDWIDTH,
     clip_seconds: float = CLIP_SECONDS,
     clips_per_song: int = CLIPS_PER_SONG,
+    augment: int = 0,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> None:
     """Encode every audio file into EnCodec codes, taking multiple clips per song.
@@ -112,19 +113,50 @@ def precompute_cache(
                 n_clips = min(clips_per_song, max_offset + 1)
                 offsets = torch.linspace(0, max_offset, n_clips).long().tolist()
 
+            # Gather every clipped (and optionally augmented) variant for this
+            # song into a single batched encode pass — one DAC forward per song
+            # instead of one per clip. Clips are all `clip_samples` long so they
+            # stack cleanly and DAC encodes the whole batch in one shot.
+            clips: list[torch.Tensor] = []
+            paths: list[Path] = []
             for idx, off in enumerate(offsets):
                 out_path = Path(cache_dir) / f"{h}_c{idx:02d}.pt"
-                if out_path.exists():
-                    continue
                 clip = wav[..., off:off + clip_samples]
-                codes = encode_audio(clip, sample_rate=sr, device=device, bandwidth=bandwidth)
-                codes = codes.squeeze(0)
-                torch.save(codes, out_path)
+                if not out_path.exists():
+                    clips.append(clip)
+                    paths.append(out_path)
+                if augment > 0:
+                    from .augment import augment_wav
+                    import hashlib as _hl
+                    for aug_idx in range(int(augment)):
+                        aug_out_path = Path(cache_dir) / f"{h}_c{idx:02d}_a{aug_idx:02d}.pt"
+                        if aug_out_path.exists():
+                            continue
+                        aug_seed = int(_hl.md5(
+                            f"{h}_{idx}_{aug_idx}_aug".encode()).hexdigest()[:8], 16)
+                        aug_clip = augment_wav(clip, SAMPLE_RATE, aug_seed)
+                        clips.append(aug_clip)
+                        paths.append(aug_out_path)
+
+            if not clips:
+                # All variants already cached.
+                continue
+
+            batch = torch.stack(clips, dim=0)  # [N_variants, 1, clip_samples]
+            codes_batch = encode_audio(
+                batch, sample_rate=sr, device=device, bandwidth=bandwidth
+            )  # [N_variants, n_q, T_frames]
+
+            for path, codes in zip(paths, codes_batch):
+                torch.save(codes, path)           # [n_q, T_frames] per file
                 total_clips += 1
-                print(f"[{i+1}/{len(files)}] clip {idx}/{n_clips-1}: "
+                tag = "clip" if "_a" not in path.stem else "aug"
+                idx_tag = path.stem.split("_c")[1].split("_")[0]
+                print(f"[{i+1}/{len(files)}] {tag} {idx_tag}: "
                       f"{f.name.encode('ascii', 'replace').decode('ascii')} -> {tuple(codes.shape)}")
         except Exception as e:
-            print(f"skip (error): {f.name} — {e}")
+                safe_name = f.name.encode('ascii', 'replace').decode('ascii')
+                print(f"skip (error): {safe_name} — {e}")
     print(f"Done. Cached {total_clips} clips from {len(files)} files.")
 
 
@@ -189,22 +221,19 @@ class AudioCodeDataset(Dataset):
             else:
                 self.files = [f for f in self.files if f.stem.split("_c")[0] in val_song_ids]
         assert len(self.files) > 0, f"no files for subset '{subset}'"
-        # Precompute delay-pattern + flatten ONCE at load time instead of on
-        # every __getitem__ access (the raw codes never change between epochs,
-        # so re-applying the pattern per access is wasted CPU). Memory cost is
-        # trivial (~4 * 753 * 8 bytes per clip).
+        # Preload all cached clip codes into GPU memory at construction time so
+        # __getitem__ is a free slice. Each cached file stores [n_q, T_frames];
+        # we transpose to [T_frames, n_q] for the parallel-head model.
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        codes_list = [torch.load(f, weights_only=True) for f in self.files]
-        bos = torch.tensor([CODEBOOK_SIZE], dtype=torch.long)
-        self.flats = [torch.cat([bos, flatten_delayed(apply_delay_pattern(c))]).to(self.device) for c in codes_list]
-        # Release the raw codes; we only need the flat sequences for training.
+        codes_list = [torch.load(f, weights_only=True) for f in self.files]   # [n_q, T]
+        self.clips = [c.t().contiguous().to(self.device).long() for c in codes_list]  # [T, n_q]
         self.codes = None
 
     def __len__(self) -> int:
-        return len(self.flats)
+        return len(self.clips)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
-        return self.flats[idx]
+        return self.clips[idx]   # [T, n_q] long
 
 
 
@@ -215,45 +244,30 @@ def collate_fn(
     batch: list[torch.Tensor],
     pad_token: int = 1024,   # CODEBOOK_SIZE = the special pad/bos id
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pad a batch of variable-length flat token sequences and build masks.
+    """Pad a batch of parallel-codebook frames and build masks.
 
     Parameters
     ----------
-    batch : list of 1-D long tensors, each shape [T_i]
+    batch : list of 2-D long tensors, each shape [T_i, n_q]
     pad_token : int
         Token id used for padding (should match the model's special token).
 
     Returns
     -------
-    tokens : torch.Tensor  shape [B, T_max]  dtype long
-        Padded token sequences.
+    tokens : torch.Tensor  shape [B, T_max, n_q]  dtype long
+        Padded frame-code tensors.
     mask : torch.Tensor  shape [B, T_max]  dtype bool
-        True where tokens are real (not pad). Used to ignore pad positions
+        True where frames are real (not pad). Used to ignore pad positions
         in the loss.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. B = len(batch)
-    2. T_max = max(t.shape[0] for t in batch)
-    3. tokens = torch.full((B, T_max), pad_token, dtype=torch.long)
-    4. mask = torch.zeros((B, T_max), dtype=torch.bool)
-    5. For i, t in enumerate(batch):
-         tokens[i, :t.shape[0]] = t
-         mask[i, :t.shape[0]] = True
-    6. Return tokens, mask
-
-    The trainer will use `mask` to set ignored positions in the loss to
-    `ignore_index=pad_token` (or construct a targets tensor where pad
-    positions are -100).
     """
     B = len(batch)
     T_max = max(t.shape[0] for t in batch)
+    n_q = batch[0].shape[1]
     device = batch[0].device
-    tokens = torch.full((B, T_max), pad_token, dtype=torch.long, device=device)
+    tokens = torch.full((B, T_max, n_q), pad_token, dtype=torch.long, device=device)
     mask = torch.zeros((B, T_max), dtype=torch.bool, device=device)
     for i, t in enumerate(batch):
-         tokens[i, :t.shape[0]] = t
+         tokens[i, :t.shape[0], :] = t
          mask[i, :t.shape[0]] = True
     return tokens, mask
 
@@ -265,11 +279,14 @@ def _cli() -> None:
     """
     import argparse
 
-    parser = argparse.ArgumentParser(description="Precompute EnCodec code cache")
+    parser = argparse.ArgumentParser(description="Precompute DAC code cache")
     parser.add_argument("--audio_dir", type=str, default=AUDIO_DIR)
     parser.add_argument("--cache_dir", type=str, default=CACHE_DIR)
     parser.add_argument("--clips_per_song", type=int, default=CLIPS_PER_SONG)
     parser.add_argument("--bandwidth", type=float, default=LM_BANDWIDTH)
+    parser.add_argument("--augment", type=int, default=0,
+                        help="Number of augmented copies per clip (default: 0; "
+                             "each augmented copy roughly doubles encode time)")
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
@@ -279,6 +296,7 @@ def _cli() -> None:
         cache_dir=args.cache_dir,
         bandwidth=args.bandwidth,
         clips_per_song=args.clips_per_song,
+        augment=args.augment,
         device=args.device,
     )
 

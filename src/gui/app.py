@@ -41,7 +41,7 @@ def build_ui() -> gr.Blocks:
                 seconds_slider = gr.Slider(
                     1, 30, value=10, step=0.5,
                     label="Seconds",
-                    info="Max depends on model's max_seq_len (~13s for default config)."
+                    info="Max depends on model's max_seq_len (~19s for default config)."
                 )
                 temp_slider = gr.Slider(
                     0.0, 2.0, value=1.0, step=0.05,

@@ -44,36 +44,32 @@ This file documents Stage A. Stage B belongs to later phases.
   `[n_q, T]` into a flat sequence of length `T + n_q - 1`.
 - Models range 300M (small) → 1.5B (large). Our target: ~40–80M params.
 
-### 2.2 EnCodec (our chosen tokenizer)
-- Repo: https://github.com/facebookresearch/encodec
-- Conv encoder → LSTM → **RVQ** → LSTM → conv decoder, trained with a
-  multi-scale STFT adversarial loss + reconstruction loss.
-- Two released checkpoints:
-  - `encodec_model_24khz()` — mono, 24 kHz, frame rate **75 Hz** (stride 320).
-  - `encodec_model_48khz()` — stereo, 48 kHz. We do **NOT** use this one.
-- Codebook size: **1024** entries per codebook (vocab id ∈ [0, 1023]).
-- Bandwidths (24 kHz model): 1.5 / 3 / 6 / 12 / 24 kbps → `n_q` = 2 / 4 / 8 / 16 / 32.
-- We use **`n_q = 8` (= 6 kbps)** for Phase 1 round-trip QA, and **`n_q = 4`**
-  for the later LM (matches MusicGen-small, halves the sequence cost).
-- License: code MIT, **weights CC-BY-NC 4.0** — research/learning use only.
-
-### 2.3 Descript Audio Codec (DAC) — not used, for comparison
+### 2.2 Descript Audio Codec (DAC) — our chosen tokenizer
 - Repo: https://github.com/descriptinc/descript-audio-codec
-- Higher fidelity for music; ~90x compression at 8 kbps; 44.1 kHz; 9 codebooks.
-- Heavier dependency chain (`audiotools`). We skip it to keep install simple,
-  but `encode.py` is written so the backend can be swapped later.
+- Conv encoder → **RVQ** → conv decoder, trained with multi-scale STFT
+  adversarial + reconstruction loss. Higher fidelity than EnCodec for music.
+- 24 kHz mono variant: stride 320 → frame rate **75 Hz** (same as EnCodec 24k).
+- Codebook size: **1024** entries per codebook (vocab id ∈ [0, 1023]).
+- We use **`n_q = 9`** (all codebooks via `n_quantizers`), which gives ~8 kbps.
+- License: **MIT** (code and weights) — no CC-NC restriction.
 
-### 2.4 AudioCraft (the library)
-- Umbrella for MusicGen + EnCodec + AudioGen + MAGNeT. We borrow EnCodec's
-  standalone pip package, not the full audiocraft install, to avoid
-  pulling xformers / Demucs / T5 we don't need.
+### 2.3 EnCodec (predecessor — not used for training)
+- Repo: https://github.com/facebookresearch/encodec
+- The original Meta codec used by MusicGen. Switch to DAC for better fidelity
+  and permissive licensing (MIT for weights). Frame rate also 75 Hz.
+- Doc retained for comparison: musicgen papers reference EnCodec parameters.
+
+### 2.4 AudioCraft / MusicGen (reference)
+- MusicGen's delay‑pattern flatten (Strategy A — column‑major interleave) and
+  shared codebook vocabulary are preserved. Text conditioning skipped.
 
 ---
 
 ## 3. Audio tokenization — the mechanics
 
 ### 3.1 Frame rate
-EnCodec 24 kHz strides the waveform by **320 samples** per frame:
+DAC 24 kHz (and EnCodec 24 kHz) strides the waveform by **320 samples** per
+frame:
 ```
 frame_rate = sample_rate / stride = 24000 / 320 = 75 Hz
 ```
@@ -91,22 +87,20 @@ code[1] = argmin_c ||(z - C0[code0]) - C1[c]||   # refines residual
 - Output shape from `model.encode(wav)` is `[B, n_q, T_frames]` of int codes.
 
 ### 3.3 Compression ratio
-At 6 kbps with 24 kHz mono (16-bit PCM ≈ 384 kbps raw):
+At ~8 kbps with 24 kHz mono (16-bit PCM ≈ 384 kbps raw):
 ```
-compression ≈ 384 / 6 ≈ 64x   (vs. waveform)
+compression ≈ 384 / 8 ≈ 48x   (vs. waveform)
 ```
-In *token* terms: 240,000 samples → 8 × 750 = 6,000 codes ≈ 40x fewer items
-for the LM to attend over. With `n_q = 4` (LM mode) that's 3,000 codes.
+In *token* terms: 240,000 samples → 9 × 750 = 6,750 codes for the LM.
 
 ### 3.4 Typical context lengths (LM perspective)
-| Clip length | Frames @75Hz | Tokens with n_q=4 (delay-flat) |
+| Clip length | Frames @75Hz | Tokens with n_q=9 (delay-flat) |
 |---|---|---|
-| 5 s  | 375  | 378  |
-| 10 s | 750  | 753  |  ← our Phase 1+ target
-| 30 s | 2250 | 2253 |  (heavy; needs chunked attn later)
+| 5 s  | 375  | 383 × 9 = 3 447 |
+| 10 s | 750  | 758 × 9 = 6 822 |  ← our target
+| 12 s | 900  | 908 × 9 = 8 172 |  (only 20 tokens below max_seq_len=8192)
 
-A sequence of 753 tokens with d_model=512, 8 layers fits comfortably in 16 GB
-VRAM at batch 8 + gradient accumulation + bf16.
+A 22.6M‑param model fits comfortably in 16 GB VRAM with batch 8 + bf16.
 
 ### 3.5 Delay pattern (preview — used in later phases, not Phase 1)
 Imagine 3 codebooks over 4 frames:
@@ -125,42 +119,47 @@ documented so you understand *why* `n_q` matters for the LM's sequence length.
 
 | Setting | Value | Why |
 |---|---|---|
-| Codec | EnCodec 24 kHz mono | Simple API, matches MusicGen |
+| Codec | DAC 24 kHz mono | Better fidelity, MIT license |
 | Sample rate | 24000 Hz | Fixed; loader resamples anything |
 | Channels | mono (mean mix) | Halves data, codec is mono |
-| `n_q` (round-trip QA) | 8 | 6 kbps, good fidelity |
-| `n_q` (future LM) | 4 | MusicGen-small parity |
-| Bandwidth | 6.0 kbps | `model.set_target_bandwidth(6.0)` |
-| Frame rate | 75 Hz | fixed by codec stride |
+| `n_q` (LM) | 9 | All DAC codebooks; ~8 kbps |
+| Frame rate | 75 Hz | fixed by codec stride (hop 320) |
 | Codebook vocab | 1024 | fixed by codec |
-| Target clip | 10 s | 750 frames |
+| Transformer LM | 8 layers, d_model=512, 8 heads | ~22.6M params |
+| Attention | GQA (n_kv_heads=4) | KV‑cache savings with moderate sharing |
+| FFN | SwiGLU, hidden=1365 | Modern efficient activation |
+| Norm | RMSNorm (pre‑residual) | Stable training |
+| lm_head | Untied | Not shared with token embedding |
+| RoPE theta | 10000.0 | Standard base frequency |
+| max_seq_len | 8192 | Allows 10 s (6822 tokens) + margin |
+| Target clip | 10 s | 750 frames → 6822 flat tokens |
 | GPU | RTX 5080 16 GB | bf16, batch 8 + accum |
 
 ---
 
-## 5. Small-model training strategies (for later phases)
+## 5. Model training strategies
 
-- **Reduce codebooks** from 8 → 4. Highest-fidelity codebooks are noisiest to
-  predict; dropping them speeds training and barely hurts recognizability.
-- **Short clips.** Train on 5–10 s fragments, not full songs. Music is
-  locally stationary — a 10 s window is enough to learn rhythm/timbre.
+- **Short clips.** Train on 5–10 s fragments. Music is locally stationary —
+  a 10 s window is enough to learn rhythm/timbre.
 - **RoPE, no learned positional embedding.** Lets us change clip length
   later without retraining embeddings.
 - **bf16 + torch.compile.** ~2x throughput on Ada/Blackwell GPUs.
 - **AdamW lr 3e-4, cosine, ~50k steps, grad-accum 4–8.** Single GPU friendly.
 - **Dropout 0.1, label smoothing 0.1.** Regularize a small model on a small
   dataset to avoid memorizing a handful of songs.
+- **EMA (decay 0.999).** Smoothed weights for generation at eval time.
 - **No text conditioning.** Unconditional generation is the fastest path to
   "recognizable musical audio" and skips T5 entirely.
 
 ---
 
-## 6. Phase 1 deliverable checklist
+## 6. Current status
 
-- [x] venv + deps installed (torch cu126, encodec, librosa, soundfile)
-- [ ] `src/encode.py` — `load_audio`, `encode_audio`, `decode_audio`, `save_audio`
-- [ ] `tests/test_roundtrip.py` — encode→decode sanity, length + finiteness
-- [ ] Manually round-trip one of your own clips; listen to the output.
-
-When the round-trip *sounds* like the input (slight quality loss is fine),
-Stage A is done and we move on to the LM in a later phase.
+- [x] **Codec:** DAC 24 kHz (17 188 cached clips, n_q=9, 10 s each).
+- [x] **Transformer LM:** AudioLM, 8 layers, GQA 4 kv-heads, SwiGLU, RMSNorm,
+      untied lm_head, RoPE, max_seq_len=8192 → ~22.6M params, 24.1M with
+      n_kv_heads=4 + untied.
+- [x] **Delay pattern:** Strategy A (column‑major interleave), n_q=9.
+- [x] **Training pipeline:** AdamW, cosine LR, EMA, bf16 + torch.compile.
+- [x] **Overfit sanity:** 100% greedy match after ~80 steps; KV‑cache identical.
+- [ ] Full generation quality needs ~50k training steps on the full dataset.

@@ -23,24 +23,33 @@ def main() -> None:
     torch.manual_seed(42)
     device = "cuda"
 
-    # Same shape the real training pipeline produces:
-    #   batch_size=8, grad_accum=2  ->  effective batch 16, but per micro-batch = 8
-    #   seq len after delay-flatten: (T_frames=753 + n_q-1=3) * n_q=4 = 3012
-    B, T = 8, 3012
+    # Parallel-head contract:
+    #   batch_size=8, grad_accum=2  ->  per micro-batch B=8
+    #   seq len = T_frames (10s @ 75 Hz) = 750, n_q=4
+    n_q = 4
+    B, T = 8, 750
+    pad = 1024
 
     raw_model = AudioLM(ModelConfig()).to(device)
     model = torch.compile(raw_model)
     raw_model.train()
 
-    # Warmup: triggers torch.compile.
-    for _ in range(3):
-        tok = torch.randint(0, 1024, (B, T), device=device, dtype=torch.long)
-        logits = model(tok)[:, :-1, :]
+    def fwd_bwd():
+        tok = torch.randint(0, 1024, (B, T, n_q), device=device, dtype=torch.long)
+        bos = torch.full((B, 1, n_q), pad, device=device, dtype=torch.long)
+        inp = torch.cat([bos, tok[:, :-1, :]], dim=1)
+        logits = model(inp)
         loss = torch.nn.functional.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
-            tok[:, 1:].reshape(-1),
+            tok.reshape(-1),
+            ignore_index=pad,
         )
         loss.backward()
+        return loss
+
+    # Warmup: triggers torch.compile.
+    for _ in range(3):
+        fwd_bwd()
         raw_model.zero_grad(set_to_none=True)
     torch.cuda.synchronize()
 
@@ -51,13 +60,7 @@ def main() -> None:
     torch.cuda.synchronize()
     start.record()
     for _ in range(N):
-        tok = torch.randint(0, 1024, (B, T), device=device, dtype=torch.long)
-        logits = model(tok)[:, :-1, :]
-        loss = torch.nn.functional.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            tok[:, 1:].reshape(-1),
-        )
-        loss.backward()
+        fwd_bwd()
         raw_model.zero_grad(set_to_none=True)
     end.record()
     torch.cuda.synchronize()
@@ -68,13 +71,7 @@ def main() -> None:
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     for _ in range(N):
-        tok = torch.randint(0, 1024, (B, T), device=device, dtype=torch.long)
-        logits = model(tok)[:, :-1, :]
-        loss = torch.nn.functional.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            tok[:, 1:].reshape(-1),
-        )
-        loss.backward()
+        fwd_bwd()
         raw_model.zero_grad(set_to_none=True)
     torch.cuda.synchronize()
     wall_ms_per_step = (time.perf_counter() - t0) * 1000 / N
@@ -85,13 +82,7 @@ def main() -> None:
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     for _ in range(N):
-        tok = torch.randint(0, 1024, (B, T), device=device, dtype=torch.long)
-        logits = model(tok)[:, :-1, :]
-        loss = torch.nn.functional.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            tok[:, 1:].reshape(-1),
-        )
-        loss.backward()
+        fwd_bwd()
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
         optim.step()
         optim.zero_grad(set_to_none=True)

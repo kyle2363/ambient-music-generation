@@ -26,12 +26,11 @@ from src.encode import CODEBOOK_SIZE, LM_N_CODEBOOKS
 
 
 def load_single_flat(file_path: Path | None = None) -> tuple[torch.Tensor, str]:
-    """Load a single flat token sequence (delay+flatten applied to raw codes).
+    """Load a single clip's codes as a parallel-codebook tensor.
 
-    Returns (flat_tokens, label) where label is the source filename.
+    Returns (codes [T, n_q] long, label) where label is the source filename.
+    The "flat" name is kept for compatibility — output is now [T, n_q].
     """
-    from src.delay_pattern import apply_delay_pattern, flatten_delayed
-
     if file_path is not None:
         path = Path(file_path)
         assert path.is_file(), f"not found: {path}"
@@ -42,10 +41,8 @@ def load_single_flat(file_path: Path | None = None) -> tuple[torch.Tensor, str]:
             raise FileNotFoundError(f"No .pt files in {CACHE_DIR}")
         path = files[0]
 
-    codes = torch.load(path, weights_only=True)
-    delayed = apply_delay_pattern(codes)
-    flat = flatten_delayed(delayed)
-    return flat, path.name
+    codes = torch.load(path, weights_only=True)  # [n_q, T]
+    return codes.t().contiguous().long(), path.name  # [T, n_q]
 
 
 def overfit_train(
@@ -57,25 +54,27 @@ def overfit_train(
     log_interval: int = 100,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> list[float]:
-    """Train on a single flat sequence until near-zero loss.
+    """Train on a single [T, n_q] codes tensor until near-zero loss.
 
-    Returns list of (step, loss) tuples for logging.
+    Returns list of per-step losses for logging.
     """
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
-    bos = torch.tensor([CODEBOOK_SIZE], dtype=torch.long)
-    tokens_with_bos = torch.cat([bos, flat_tokens])
-    tokens = tokens_with_bos.unsqueeze(0).to(device)
+    tokens = flat_tokens.unsqueeze(0).to(device)    # [1, T, n_q]
+    T, n_q = flat_tokens.shape
     pad_token = CODEBOOK_SIZE
+    bos_frame = torch.full((1, 1, n_q), pad_token,
+                           dtype=tokens.dtype, device=device)
 
     history: list[float] = []
     model.train()
 
     for step in range(max_steps):
-        logits = model(tokens)[:, :-1, :]
-        targets = tokens[:, 1:]
+        # Shifted input: BOS frame + frames 0..T-2; predict frames 0..T-1.
+        input_tokens = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
+        logits = model(input_tokens)                # [1, T, n_q, vocab]
         loss = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
-            targets.reshape(-1),
+            tokens.reshape(-1),
             ignore_index=pad_token,
             label_smoothing=0.0,
         )
@@ -105,45 +104,46 @@ def primed_greedy_generate(
     use_cache: bool = True,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> torch.Tensor:
-    """Generate tokens greedily starting from a real prefix.
+    """Generate ``num_generate`` frames greedily starting from a real prefix.
 
-    Feeds BOS + prefix_tokens via teacher forcing, then generates num_generate
-    tokens via argmax sampling. Returns only the generated tokens (not prefix).
+    prefix_tokens: [T_prefix, n_q] real codes.
+    Returns: [num_generate, n_q] argmax-sampled codes.
     """
     model.eval()
-    bos = CODEBOOK_SIZE
-    prefix_list = prefix_tokens.tolist()
+    pad_token = CODEBOOK_SIZE
+    n_q = prefix_tokens.shape[-1]
+    prefix = prefix_tokens.unsqueeze(0).to(device)    # [1, T_prefix, n_q]
+    bos_frame = torch.full((1, 1, n_q), pad_token,
+                           dtype=prefix.dtype, device=device)
 
     if use_cache:
-        bos_t = torch.tensor([[bos]], dtype=torch.long, device=device)
-        logits, past_kvs = model(bos_t, past_kvs=[])
-
-        for token_val in prefix_list:
-            t = torch.tensor([[token_val]], dtype=torch.long, device=device)
-            logits, past_kvs = model(t, past_kvs=past_kvs)
+        # Prime: feed BOS, then every prefix frame through the cache.
+        logits, past_kvs = model(bos_frame, past_kvs=[])
+        for t in range(prefix.shape[1]):
+            logits, past_kvs = model(prefix[:, t:t + 1, :], past_kvs=past_kvs)
 
         generated: list[torch.Tensor] = []
-        next_logits = logits[:, -1, :]
-        next_token = next_logits.argmax(dim=-1, keepdim=True)
-        generated.append(next_token)
+        next_codes = logits[:, -1, :].argmax(dim=-1)   # [1, n_q]
+        generated.append(next_codes)
 
         for _ in range(num_generate - 1):
-            logits, past_kvs = model(next_token, past_kvs=past_kvs)
-            next_logits = logits[:, -1, :]
-            next_token = next_logits.argmax(dim=-1, keepdim=True)
-            generated.append(next_token)
+            next_input = next_codes.unsqueeze(1)         # [1, 1, n_q]
+            logits, past_kvs = model(next_input, past_kvs=past_kvs)
+            next_codes = logits[:, -1, :].argmax(dim=-1)
+            generated.append(next_codes)
 
-        return torch.cat(generated, dim=1)[0]
+        return torch.cat(generated, dim=0)               # [num_generate, n_q]
     else:
-        full = torch.tensor([[bos] + prefix_list], dtype=torch.long, device=device)
-
+        # Recompute the whole prefix each step.
+        full = torch.cat([bos_frame, prefix], dim=1)    # [1, 1+T_prefix, n_q]
+        generated: list[torch.Tensor] = []
         for _ in range(num_generate):
-            logits = model(full)
-            next_logits = logits[:, -1, :]
-            next_token = next_logits.argmax(dim=-1, keepdim=True)
-            full = torch.cat([full, next_token], dim=1)
+            logits = model(full)                        # [1, T, n_q, vocab]
+            next_codes = logits[:, -1, :].argmax(dim=-1)  # [1, n_q]
+            generated.append(next_codes)
+            full = torch.cat([full, next_codes.unsqueeze(1)], dim=1)
 
-        return full[0, len(prefix_list) + 1:]
+        return torch.cat(generated, dim=0)               # [num_generate, n_q]
 
 
 def run_overfit(
@@ -162,8 +162,8 @@ def run_overfit(
 
     print(f"\n{'='*60}")
     print(f"Overfit test: {clip_label}")
-    print(f"  Sequence length: {T} tokens")
-    print(f"  Prefix: {prefix_len}   Generate: {gen_len}")
+    print(f"  Sequence length: {T} frames, n_q={flat_tokens.shape[1]}")
+    print(f"  Prefix: {prefix_len} frames   Generate: {gen_len} frames")
     print(f"{'='*60}")
 
     config = ModelConfig(dropout=0.0)
@@ -195,16 +195,16 @@ def run_overfit(
     )
     gen_dt_uncached = time.perf_counter() - t0
 
-    match_cached = (gen_cached == ground_truth).sum().item()
-    match_uncached = (gen_uncached == ground_truth).sum().item()
+    match_cached = (gen_cached == ground_truth).all(dim=-1).sum().item()
+    match_uncached = (gen_uncached == ground_truth).all(dim=-1).sum().item()
     cache_identical = torch.equal(gen_cached, gen_uncached)
 
     pct_cached = 100.0 * match_cached / gen_len
     pct_uncached = 100.0 * match_uncached / gen_len
 
-    print(f"\nResults ({gen_len} generated tokens):")
-    print(f"  cached:   {match_cached}/{gen_len} = {pct_cached:.2f}% match")
-    print(f"  uncached: {match_uncached}/{gen_len} = {pct_uncached:.2f}% match")
+    print(f"\nResults ({gen_len} generated frames):")
+    print(f"  cached:   {match_cached}/{gen_len} = {pct_cached:.2f}% frames match")
+    print(f"  uncached: {match_uncached}/{gen_len} = {pct_uncached:.2f}% frames match")
     print(f"  KV-cache identical: {cache_identical}")
 
     if not cache_identical:
