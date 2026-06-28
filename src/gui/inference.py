@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..model import AudioLM, ModelConfig
+from ..model import AudioLM, ModelConfig, CoarseToFineAudioLM
 from ..encode import FRAME_RATE
 from ..generate import generate_audio
 from ..train import TrainConfig
@@ -18,7 +18,8 @@ torch.serialization.add_safe_globals([(TrainConfig, "__main__.TrainConfig"), Tra
 # Also inject into __main__ so find_class can resolve it.
 setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", TrainConfig)
 
-_model_cache: dict[str, AudioLM] = {}
+ModelT = AudioLM | CoarseToFineAudioLM
+_model_cache: dict[str, ModelT] = {}
 
 CHECKPOINT_DIR = Path(__file__).resolve().parent.parent.parent / "checkpoints"
 
@@ -30,18 +31,29 @@ def get_available_checkpoints() -> list[str]:
     return [str(f) for f in files]
 
 
-def load_checkpoint(path: str | Path, device: str = "cpu", use_ema: bool = False) -> AudioLM:
+def load_checkpoint(path: str | Path, device: str = "cpu", use_ema: bool = False) -> ModelT:
     path = str(Path(path).resolve())
     if path in _model_cache and not use_ema:
         model = _model_cache[path].to(device)
         return model
 
     ckpt = torch.load(path, map_location=device)
-    model = AudioLM(ModelConfig()).to(device)
-    state_dict = ckpt["ema_model"] if (use_ema and "ema_model" in ckpt) else ckpt["model"]
-    if any(k.startswith("_orig_mod.") for k in state_dict):
-        state_dict = {k.replace("_orig_mod.", "", 1): v for k, v in state_dict.items()}
-    model.load_state_dict(state_dict)
+    if "coarse" in ckpt:
+        model = CoarseToFineAudioLM().to(device)
+        if use_ema and "ema_model" in ckpt:
+            sd = ckpt["ema_model"]
+            if any(k.startswith("_orig_mod.") for k in sd):
+                sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+            model.load_state_dict(sd)
+        else:
+            model.coarse.load_state_dict(ckpt["coarse"])
+            model.fine.load_state_dict(ckpt["fine"])
+    else:
+        model = AudioLM(ModelConfig()).to(device)
+        state_dict = ckpt["ema_model"] if (use_ema and "ema_model" in ckpt) else ckpt["model"]
+        if any(k.startswith("_orig_mod.") for k in state_dict):
+            state_dict = {k.replace("_orig_mod.", "", 1): v for k, v in state_dict.items()}
+        model.load_state_dict(state_dict)
     model.eval()
     if not use_ema:
         _model_cache[path] = model
@@ -49,7 +61,7 @@ def load_checkpoint(path: str | Path, device: str = "cpu", use_ema: bool = False
 
 
 def run_generate(
-    model: AudioLM,
+    model: ModelT,
     seconds: float = 10.0,
     temperature: float = 1.0,
     top_k: int = 0,

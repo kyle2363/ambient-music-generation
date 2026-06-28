@@ -9,7 +9,7 @@ import pytest
 import soundfile as sf
 import torch
 
-from src.model import AudioLM, ModelConfig
+from src.model import AudioLM, ModelConfig, CoarseToFineAudioLM
 from src.train import TrainConfig
 from src.gui.inference import get_available_checkpoints, load_checkpoint, run_generate
 from src.gui.audio_io import save_wav
@@ -21,7 +21,7 @@ torch.serialization.add_safe_globals([(TrainConfig, "__main__.TrainConfig"), Tra
 setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", TrainConfig)
 
 
-def _make_tiny_model() -> AudioLM:
+def _make_tiny_model() -> AudioLM | CoarseToFineAudioLM:
     config = ModelConfig(
         vocab_size=1025,
         n_codebooks=4,
@@ -47,8 +47,26 @@ def test_load_checkpoint_roundtrip(tmp_path):
 
     loaded = load_checkpoint(str(path), device="cpu")
     assert isinstance(loaded, AudioLM)
-    assert loaded.config.d_model == 512
-    assert loaded.config.n_layers == 8
+    assert loaded.config.d_model == ModelConfig().d_model
+    assert loaded.config.n_layers == ModelConfig().n_layers
+    assert loaded.config.n_codebooks == ModelConfig().n_codebooks
+
+
+def test_load_two_stage_checkpoint(tmp_path):
+    """Two-stage checkpoint saved by train.py mode='two_stage': coarse+fine keys."""
+    model = CoarseToFineAudioLM()
+    model.eval()
+    train_cfg = TrainConfig(mode="two_stage")
+    path = tmp_path / "two_stage.pt"
+    torch.save({
+        "coarse": model.coarse.state_dict(),
+        "fine": model.fine.state_dict(),
+        "step": 100, "config": train_cfg,
+    }, path)
+
+    loaded = load_checkpoint(str(path), device="cpu")
+    assert hasattr(loaded, "coarse"), "loaded model should have .coarse"
+    assert hasattr(loaded, "fine"), "loaded model should have .fine"
     assert loaded.config.n_codebooks == 4
 
 

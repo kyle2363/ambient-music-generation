@@ -21,9 +21,11 @@ Training recipe (from architecture.md):
     - Max seq len ~2048 (fits 10s clips at n_q=4)
 
 Run training:
-    .\\.venv\\Scripts\\python.exe -m src.train --batch_size 8 --grad_accum 4 --max_steps 4000
+    .\\.venv\\Scripts\\python.exe -m src.train --batch_size 8 --grad_accum 4 --max_steps 30000
 
-    .\\.venv\\Scripts\\python.exe -m src.train --resume checkpoints\\lm_step6000.pt --max_steps 20000
+    .\\.venv\\Scripts\\python.exe -m src.train --resume checkpoints\\lm_best.pt --max_steps 40000
+
+    .\\.venv\\Scripts\\python.exe -m src.train --mode two_stage --max_steps 50000 --lr_floor 0.01 --codebook_weights 1.0 1.5 2.0 2.5
 
 Run the test:
     .\\.venv\\Scripts\\python.exe -m pytest tests/test_train.py -s
@@ -45,7 +47,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from .model import AudioLM, ModelConfig, lm_loss
+from .model import AudioLM, ModelConfig, lm_loss, weighted_lm_loss
+from .model import CoarseToFineAudioLM
 from .dataset import (
     AudioCodeDataset,
     CACHE_DIR,
@@ -76,17 +79,22 @@ class TrainConfig:
     save_every: int = 2000
     out_dir: str = "checkpoints"
     bf16: bool = True
-    label_smooth: float = 0.1
+    label_smooth: float = 0.05
     seed: int = 42
-    val_size: int = 168
-    patience: int = 5
+    val_size: int = 336
+    patience: int = 15
     ema_decay: float = 0.999
     use_ema: bool = True
     eval_generate: bool = True
     eval_seconds: float = 3.0
     log_csv: str | None = "checkpoints/training_log.csv"
     resume: str | None = None
+    num_workers: int = 2
+    prefetch_factor: int = 2
     no_compile: bool = False
+    codebook_weights: tuple = (1.0, 1.5, 2.0, 2.5)
+    lr_floor: float = 0.01
+    mode: str = "single"
 
 
 # ============================================================================
@@ -114,7 +122,7 @@ def get_lr(step: int, config: TrainConfig) -> float:
     if step < config.warmup_steps:
         return config.lr * (step / config.warmup_steps)
     if step >= config.max_steps:
-         return config.lr * 0.1   
+         return config.lr * config.lr_floor   
     progress = (step - config.warmup_steps) / (config.max_steps - config.warmup_steps)
     return config.lr * 0.5 * (1.0 + math.cos(math.pi * progress))
     
@@ -124,38 +132,26 @@ def get_lr(step: int, config: TrainConfig) -> float:
 #  Train one step (forward + backward, no optimizer step)
 # ============================================================================
 def train_step(
-    model: AudioLM,
+    model: AudioLM | CoarseToFineAudioLM,
     tokens: torch.Tensor,
     mask: torch.Tensor,
     pad_token: int,
     label_smooth: float,
+    codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0),
 ) -> torch.Tensor:
-    """Run a single forward + backward pass.
-
-    tokens : [B, T, n_q] long  — parallel codebook frame codes (no flatten).
-    mask   : [B, T] bool       — True at valid (non-pad) frames.
-    pad_token: int             — id used for BOS and padding (typically 1024).
-
-    The model is fed a shifted input (BOS frame, then frames 0..T-2) and must
-    predict the all-codebook target at each frame position (next-frame
-    prediction across n_q codebooks in parallel).
-    """
     B, T, n_q = tokens.shape
 
     bos_frame = torch.full(
         (B, 1, n_q), pad_token, dtype=tokens.dtype, device=tokens.device
     )
-    # Input frame t is codes[t-1] (with t=0 being BOS); predict codes[t].
-    input_tokens = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)  # [B, T, n_q]
+    input_tokens = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
 
-    logits = model(input_tokens)                     # [B, T, n_q, vocab]
-    targets = tokens.masked_fill(~mask.unsqueeze(-1), pad_token)  # [B, T, n_q]
+    logits = model(input_tokens, cond_codes=tokens)
+    targets = tokens.masked_fill(~mask.unsqueeze(-1), pad_token)
 
-    loss = F.cross_entropy(
-        logits.reshape(-1, logits.size(-1)),
-        targets.reshape(-1),
-        ignore_index=pad_token,
-        label_smoothing=label_smooth,
+    loss = weighted_lm_loss(
+        logits, targets, weights=list(codebook_weights),
+        ignore_index=pad_token, label_smoothing=label_smooth,
     )
     return loss
 
@@ -246,7 +242,10 @@ def train(config: TrainConfig) -> None:
     torch.manual_seed(config.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    raw_model = AudioLM(ModelConfig()).to(device)
+    if config.mode == "two_stage":
+        raw_model = CoarseToFineAudioLM().to(device)
+    else:
+        raw_model = AudioLM(ModelConfig()).to(device)
 
     resume_step = 0
     best_val_loss = float("inf")
@@ -255,10 +254,25 @@ def train(config: TrainConfig) -> None:
         torch.serialization.add_safe_globals([TrainConfig])
         setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", TrainConfig)
         ckpt = torch.load(config.resume, map_location=device, weights_only=False)
-        sd = ckpt["model"]
-        if any(k.startswith("_orig_mod.") for k in sd):
-            sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
-        raw_model.load_state_dict(sd)
+        if config.mode == "two_stage":
+            if "coarse" in ckpt:
+                raw_model.coarse.load_state_dict(
+                    {k.replace("_orig_mod.", "", 1): v for k, v in ckpt["coarse"].items()}
+                )
+                raw_model.fine.load_state_dict(
+                    {k.replace("_orig_mod.", "", 1): v for k, v in ckpt["fine"].items()}
+                )
+            else:
+                sd = ckpt["model"]
+                if any(k.startswith("_orig_mod.") for k in sd):
+                    sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+                raw_model.coarse.load_state_dict(sd)
+                print("loaded single-model checkpoint into coarse stage (fine randomly init)")
+        else:
+            sd = ckpt["model"]
+            if any(k.startswith("_orig_mod.") for k in sd):
+                sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+            raw_model.load_state_dict(sd)
         resume_step = ckpt.get("step", 0)
         best_val_loss = ckpt.get("val_loss", float("inf"))
         print(f"resumed from {config.resume} at step {resume_step} (val_loss={best_val_loss:.4f})")
@@ -275,12 +289,21 @@ def train(config: TrainConfig) -> None:
 
     train_ds = AudioCodeDataset(CACHE_DIR, subset="train", val_size=config.val_size)
     val_ds = AudioCodeDataset(CACHE_DIR, subset="val", val_size=config.val_size)
-    train_loader = DataLoader(train_ds, batch_size=config.batch_size,
-                              shuffle=True, collate_fn=collate_fn,
-                              num_workers=0, drop_last=True)
-    val_loader = DataLoader(val_ds, batch_size=config.batch_size,
-                            shuffle=False, collate_fn=collate_fn,
-                            num_workers=0, drop_last=False)
+    # num_workers>0 is now safe: the dataset no longer holds any GPU/CUDA
+    # state — every __getitem__ returns a CPU long tensor read lazily from
+    # disk (either a per-clip .pt or a memory-mapped slice of cache.bin),
+    # so each worker process can independently decompress/read batches
+    # in parallel with the GPU step. persistent_workers keeps the worker
+    # processes (and their open file handles / memmaps) alive across epochs
+    # so we don't pay the spawn cost every iteration.
+    loader_kwargs = dict(
+        batch_size=config.batch_size, collate_fn=collate_fn,
+        num_workers=config.num_workers,
+        persistent_workers=(config.num_workers > 0),
+        prefetch_factor=(config.prefetch_factor if config.num_workers > 0 else None),
+    )
+    train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, **loader_kwargs)
+    val_loader = DataLoader(val_ds, shuffle=False, drop_last=False, **loader_kwargs)
 
     optimizer = torch.optim.AdamW(
              raw_model.parameters(), lr=config.lr, weight_decay=config.weight_decay,
@@ -288,7 +311,10 @@ def train(config: TrainConfig) -> None:
 
     ema_model = None
     if config.use_ema:
-        ema_model = AudioLM(ModelConfig()).to(device)
+        if config.mode == "two_stage":
+            ema_model = CoarseToFineAudioLM().to(device)
+        else:
+            ema_model = AudioLM(ModelConfig()).to(device)
         if config.resume and "ema_model" in ckpt:
             ema_sd = ckpt["ema_model"]
             if any(k.startswith("_orig_mod.") for k in ema_sd):
@@ -297,7 +323,7 @@ def train(config: TrainConfig) -> None:
         else:
             ema_model.load_state_dict(raw_model.state_dict())
         ema_model.eval()
-        print("EMA enabled")
+        print("EMA enabled (mode={})".format(config.mode))
 
     Path(config.out_dir).mkdir(parents=True, exist_ok=True)
     (Path(config.out_dir) / "samples").mkdir(parents=True, exist_ok=True)
@@ -330,7 +356,8 @@ def train(config: TrainConfig) -> None:
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
                 loss = train_step(model, tokens, mask,
                                 pad_token=CODEBOOK_SIZE,
-                                label_smooth=config.label_smooth)
+                                label_smooth=config.label_smooth,
+                                codebook_weights=config.codebook_weights)
             (loss / config.grad_accum).backward()
             running_loss += loss.detach()
 
@@ -370,6 +397,7 @@ def train(config: TrainConfig) -> None:
             eval_model.eval()
 
             val_loss_total = 0.0
+            per_cb_total = [0.0] * raw_model.config.n_codebooks
             val_batches = 0
             for val_tokens, val_mask in val_loader:
                 val_tokens = val_tokens.to(device)
@@ -382,19 +410,29 @@ def train(config: TrainConfig) -> None:
                 input_tokens = torch.cat([bos_frame, val_tokens[:, :-1, :]], dim=1)
                 with torch.no_grad():
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
-                        logits = eval_model(input_tokens)
+                        logits = eval_model(input_tokens, cond_codes=val_tokens)
                         targets = val_tokens.masked_fill(
                             ~val_mask.unsqueeze(-1), CODEBOOK_SIZE
                         )
-                        vloss = F.cross_entropy(
-                            logits.reshape(-1, logits.size(-1)),
-                            targets.reshape(-1),
+                        vloss = weighted_lm_loss(
+                            logits, targets, weights=list(config.codebook_weights),
                             ignore_index=CODEBOOK_SIZE,
+                            label_smoothing=config.label_smooth,
                         )
+                        for k in range(n_q):
+                            cb_loss = F.cross_entropy(
+                                logits[:, :, k].reshape(-1, logits.size(-1)),
+                                targets[:, :, k].reshape(-1),
+                                ignore_index=CODEBOOK_SIZE,
+                                label_smoothing=config.label_smooth,
+                            )
+                            per_cb_total[k] += cb_loss.item()
                 val_loss_total += vloss.item()
                 val_batches += 1
             val_loss = val_loss_total / val_batches
-            pbar.write(f"step {step}  val_loss={val_loss:.4f}")
+            per_cb_avg = [t / val_batches for t in per_cb_total]
+            cb_str = "  ".join(f"cb{k}={v:.4f}" for k, v in enumerate(per_cb_avg))
+            pbar.write(f"step {step}  val_loss={val_loss:.4f}  {cb_str}")
 
             if config.log_csv:
                 log_path = Path(config.log_csv)
@@ -405,6 +443,15 @@ def train(config: TrainConfig) -> None:
                     if is_new:
                         w.writerow(["step", "val_loss"])
                     w.writerow([step, f"{val_loss:.4f}"])
+
+                # Per-codebook loss in a separate CSV
+                cb_path = log_path.parent / "per_codebook_log.csv"
+                cb_new = not cb_path.exists()
+                with open(cb_path, "a", newline="") as f:
+                    w = csv.writer(f)
+                    if cb_new:
+                        w.writerow(["step"] + [f"cb{k}" for k in range(len(per_cb_avg))])
+                    w.writerow([step] + [f"{v:.4f}" for v in per_cb_avg])
 
             plot_path = Path(config.out_dir) / "training_plot.png"
             plot_training(csv_path=config.log_csv, output_path=str(plot_path))
@@ -422,8 +469,13 @@ def train(config: TrainConfig) -> None:
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
                 steps_without_improvement = 0
-                ckpt_save = {"model": raw_model.state_dict(),
-                             "step": step, "val_loss": val_loss, "config": config}
+                if config.mode == "two_stage":
+                    ckpt_save = {"coarse": raw_model.coarse.state_dict(),
+                                 "fine": raw_model.fine.state_dict(),
+                                 "step": step, "val_loss": val_loss, "config": config}
+                else:
+                    ckpt_save = {"model": raw_model.state_dict(),
+                                 "step": step, "val_loss": val_loss, "config": config}
                 if config.use_ema and ema_model is not None:
                     ckpt_save["ema_model"] = ema_model.state_dict()
                 best_path = Path(config.out_dir) / "lm_best.pt"
@@ -439,8 +491,13 @@ def train(config: TrainConfig) -> None:
             raw_model.train()
 
         if step % config.save_every == 0:
-            ckpt_save = {"model": raw_model.state_dict(),
-                         "step": step, "config": config}
+            if config.mode == "two_stage":
+                ckpt_save = {"coarse": raw_model.coarse.state_dict(),
+                             "fine": raw_model.fine.state_dict(),
+                             "step": step, "config": config}
+            else:
+                ckpt_save = {"model": raw_model.state_dict(),
+                             "step": step, "config": config}
             if config.use_ema and ema_model is not None:
                 ckpt_save["ema_model"] = ema_model.state_dict()
             ckpt = Path(config.out_dir) / f"lm_step{step}.pt"
@@ -466,8 +523,18 @@ def _cli() -> None:
     parser.add_argument("--out_dir", type=str, default="checkpoints")
     parser.add_argument("--resume", type=str, default=None,
                         help="Resume from a checkpoint file")
+    parser.add_argument("--num_workers", type=int, default=2,
+                        help="DataLoader worker processes (0 = sync in main; default 2)")
     parser.add_argument("--no-compile", action="store_true",
                         help="Disable torch.compile (use eager mode)")
+    parser.add_argument("--lr_floor", type=float, default=0.01,
+                        help="LR floor as fraction of peak (default 0.01)")
+    parser.add_argument("--codebook_weights", type=float, nargs=4,
+                        default=[1.0, 1.5, 2.0, 2.5],
+                        help="Per-codebook loss weights (4 floats)")
+    parser.add_argument("--mode", type=str, default="single",
+                        choices=["single", "two_stage"],
+                        help="'single' = AudioLM (Phase A), 'two_stage' = CoarseToFine (Phase B)")
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -477,7 +544,11 @@ def _cli() -> None:
         lr=args.lr,
         out_dir=args.out_dir,
         resume=args.resume,
+        num_workers=args.num_workers,
         no_compile=args.no_compile,
+        lr_floor=args.lr_floor,
+        codebook_weights=tuple(args.codebook_weights),
+        mode=args.mode,
     )
     train(config)
 

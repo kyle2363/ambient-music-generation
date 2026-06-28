@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -40,20 +41,25 @@ def test_precompute_cache_multi_clip(monkeypatch, tmp_path):
     precompute_cache(
         audio_dir=str(audio_dir),
         cache_dir=str(cache_dir),
-        clips_per_song=3,
+        max_clips=128,
         device="cpu",
     )
 
-    cache_files = sorted(cache_dir.glob("*_c*.pt"))
-    assert len(cache_files) == 3, f"expected 3 cache files, got {len(cache_files)}"
-    for tag in ["_c00", "_c01", "_c02"]:
-        assert any(tag in f.name for f in cache_files), f"missing {tag}"
+    bin_path = cache_dir / "cache.bin"
+    idx_path = cache_dir / "cache.index.json"
+    assert bin_path.exists(), "cache.bin not created"
+    assert idx_path.exists(), "cache.index.json not created"
+
+    with open(idx_path) as f:
+        index = json.load(f)
+    assert len(index["files"]) == 1, f"expected 1 entry, got {len(index['files'])}"
+    assert index["files"][0]["stem"].endswith("_c00")
+    assert index["n_q"] == LM_N_CODEBOOKS
 
     ds = AudioCodeDataset(str(cache_dir))
-    assert len(ds) == 3
-    for i in range(3):
+    assert len(ds) == 1
+    for i in range(1):
         clip = ds[i]
-        # Parallel-head dataset items are [T, n_q] long tensors.
         assert clip.ndim == 2, f"expected 2-D, got shape {tuple(clip.shape)}"
         assert clip.dtype == torch.long
         assert clip.shape[-1] == LM_N_CODEBOOKS, \
@@ -70,12 +76,18 @@ def test_precompute_cache_short_song(monkeypatch, tmp_path):
     precompute_cache(
         audio_dir=str(audio_dir),
         cache_dir=str(cache_dir),
-        clips_per_song=8,
+        max_clips=128,
         device="cpu",
     )
 
-    cache_files = sorted(cache_dir.glob("*_c*.pt"))
-    assert len(cache_files) == 1, f"expected 1 clipped file, got {len(cache_files)}"
+    bin_path = cache_dir / "cache.bin"
+    idx_path = cache_dir / "cache.index.json"
+    assert bin_path.exists(), "cache.bin not created"
+    assert idx_path.exists(), "cache.index.json not created"
+
+    with open(idx_path) as f:
+        index = json.load(f)
+    assert len(index["files"]) == 1, f"expected 1 clipped file, got {len(index['files'])}"
 
 
 def test_precompute_cache_too_short_skipped(monkeypatch, tmp_path):
@@ -88,8 +100,8 @@ def test_precompute_cache_too_short_skipped(monkeypatch, tmp_path):
     precompute_cache(
         audio_dir=str(audio_dir),
         cache_dir=str(cache_dir),
-        clips_per_song=8,
+        max_clips=128,
         device="cpu",
     )
-    cache_files = sorted(cache_dir.glob("*_c*.pt"))
-    assert len(cache_files) == 0, f"expected 0 files, got {len(cache_files)}"
+    bin_path = cache_dir / "cache.bin"
+    assert not bin_path.exists(), f"cache.bin should not exist for too-short song, got {bin_path}"

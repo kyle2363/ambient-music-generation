@@ -34,9 +34,9 @@ def extract_instrumentals(from_song=None, to_song=None, single_file=None):
         normalization_threshold=0.9,
         output_single_stem="instrumental",
         sample_rate=24000,
-        mdx_params={"hop_length": 1024, "segment_size": 256, "overlap": 0.25, "batch_size": 1, "enable_denoise": False},
+        mdxc_params={"segment_size": 256, "overlap": 8, "batch_size": 1, "override_model_segment_size": False, "pitch_shift": 0},
     )
-    sep.load_model("UVR-MDX-NET-Inst_HQ_5.onnx")
+    sep.load_model("mel_band_roformer_instrumental_instv8_gabox.ckpt")
 
     if single_file:
         print(f"Processing test file: {single_file}")

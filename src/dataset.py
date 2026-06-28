@@ -36,6 +36,7 @@ import random
 from pathlib import Path
 from typing import Optional
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset
 
@@ -57,7 +58,7 @@ AUDIO_DIR: str = "instrumentals"          # root of the mp3 collection
 CACHE_DIR: str = "data/encoded_cache"     # where precomputed .pt files live
 CLIP_SECONDS: float = 10.0                # training clip length
 CLIP_SAMPLES: int = int(SAMPLE_RATE * CLIP_SECONDS)   # 240000
-CLIPS_PER_SONG: int = 8                  # number of evenly-spaced clips per song
+MAX_CLIPS: int = 128                     # safety cap for abnormally long songs
 # DAC 24kHz LM mode: n_q=9 codebooks, all at 24 kHz / 75 fps
 LM_BANDWIDTH: float = 6.0  # placeholder; DAC ignores bandwidth, n_q is fixed by LM_N_CODEBOOKS
 
@@ -70,94 +71,180 @@ def precompute_cache(
     cache_dir: str | Path = CACHE_DIR,
     bandwidth: float = LM_BANDWIDTH,
     clip_seconds: float = CLIP_SECONDS,
-    clips_per_song: int = CLIPS_PER_SONG,
+    max_clips: int = MAX_CLIPS,
     augment: int = 0,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> None:
-    """Encode every audio file into EnCodec codes, taking multiple clips per song.
+    """Encode every audio file into DAC codes via contiguous 10-second tiles.
+
+    Writes a flat ``cache.bin`` (int64 memmap) + ``cache.index.json`` directly
+    (no per-clip ``.pt`` files).  Idempotent: re-running skips clips whose stem
+    is already recorded in the index.
 
     For each .mp3/.wav/.flac file found recursively:
       1. load_audio -> wav [1, T]
-      2. Take *clips_per_song* evenly-spaced 10-second windows from the song.
+      2. Tile the song into contiguous non-overlapping 10-second clips
+         (e.g. a 120s song -> 12 clips, a 60s song -> 6 clips).
          Short songs (< 10 s) are padded and contribute 1 clip if >= 5 s.
-      3. encode_audio with bandwidth=LM_BANDWIDTH -> codes [1, n_q=4, T_frames]
-      4. Squeeze batch dim -> codes [n_q, T_frames]
-      5. Save as cache_dir/<filename_hash>_c{idx:02d}.pt
+         Clips capped at *max_clips* for abnormally long songs.
+      3. encode_audio with bandwidth=LM_BANDWIDTH -> codes [1, n_q, T_frames]
+      4. Append raw [T, n_q] int64 rows to cache.bin.
+      5. Update cache.index.json with per-clip (stem, offset, T) entries.
     """
+    import hashlib
+    import json
+
     Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    bin_path = Path(cache_dir) / "cache.bin"
+    idx_path = Path(cache_dir) / "cache.index.json"
+
+    existing_stems: set[str] = set()
+    offset_frames = 0
+    cached_n_q: int | None = None
+    old_entries: list[dict] = []
+
+    if idx_path.exists():
+        with open(idx_path, "r") as fh:
+            meta = json.load(fh)
+        cached_n_q = meta["n_q"]
+        old_entries = meta["files"]
+        existing_stems = {e["stem"] for e in old_entries}
+        offset_frames = meta["frames"]
+        if not bin_path.exists():
+            raise RuntimeError("cache.index.json exists but cache.bin is missing — corrupt cache")
+        expected_bytes = offset_frames * cached_n_q * 8
+        actual_bytes = bin_path.stat().st_size
+        if actual_bytes > expected_bytes:
+            # Truncate trailing garbage from an interrupted previous run.
+            with open(bin_path, "r+b") as f:
+                f.truncate(expected_bytes)
+            print(f"Truncated cache.bin from {actual_bytes} to {expected_bytes} bytes "
+                  f"(recovered from interrupted run)")
+        elif actual_bytes < expected_bytes:
+            raise RuntimeError(
+                f"cache.bin is smaller than index indicates "
+                f"({actual_bytes} < {expected_bytes}) — corrupt"
+            )
+
     files = sorted(Path(audio_dir).rglob("*"))
     files = [f for f in files if f.suffix.lower() in {".mp3",".wav",".flac",".ogg",".aac",".opus"}]
-    import hashlib
 
     clip_samples = int(SAMPLE_RATE * clip_seconds)
 
-    total_clips = 0
-    for i, f in enumerate(files):
-        try:
-            h = hashlib.md5(str(f).encode()).hexdigest()[:16]
-            wav, sr = load_audio(f, sample_rate=SAMPLE_RATE)
-            wav_len = wav.shape[-1]
+    new_entries: list[dict] = []
+    total_new = 0
 
-            # Determine number of clips and their evenly-spaced offsets
-            if wav_len < clip_samples:
-                if wav_len >= clip_samples * 0.5:
-                    n_clips = 1
-                    offsets = [0]
-                    pad_len = clip_samples - wav_len
-                    wav = torch.nn.functional.pad(wav, (0, pad_len))
+    # Deferred file handle — only created on the first song that actually
+    # produces new clips, so an empty run never touches cache.bin.
+    f_out = None
+    try:
+        for i, f_audio in enumerate(files):
+            song_new_entries: list[dict] = []
+            try:
+                h = hashlib.md5(str(f_audio).encode()).hexdigest()[:16]
+                wav, sr = load_audio(f_audio, sample_rate=SAMPLE_RATE)
+                wav_len = wav.shape[-1]
+
+                if wav_len < clip_samples:
+                    if wav_len >= clip_samples * 0.5:
+                        n_clips = 1
+                        offsets = [0]
+                        pad_len = clip_samples - wav_len
+                        wav = torch.nn.functional.pad(wav, (0, pad_len))
+                    else:
+                        print(f"skip (too short): {f_audio.name}")
+                        continue
                 else:
-                    print(f"skip (too short): {f.name}")
+                    n_clips = wav_len // clip_samples
+                    n_clips = min(n_clips, max_clips)
+                    offsets = list(range(0, n_clips * clip_samples, clip_samples))
+
+                clips_to_encode: list[torch.Tensor] = []
+                stems_to_encode: list[str] = []
+                for idx, off in enumerate(offsets):
+                    stem = f"{h}_c{idx:02d}"
+                    clip = wav[..., off:off + clip_samples]
+                    if stem not in existing_stems:
+                        clips_to_encode.append(clip)
+                        stems_to_encode.append(stem)
+                    if augment > 0:
+                        from .augment import augment_wav
+                        import hashlib as _hl
+                        for aug_idx in range(int(augment)):
+                            aug_stem = f"{h}_c{idx:02d}_a{aug_idx:02d}"
+                            if aug_stem in existing_stems:
+                                continue
+                            aug_seed = int(_hl.md5(
+                                f"{h}_{idx}_{aug_idx}_aug".encode()).hexdigest()[:8], 16)
+                            aug_clip = augment_wav(clip, SAMPLE_RATE, aug_seed)
+                            clips_to_encode.append(aug_clip)
+                            stems_to_encode.append(aug_stem)
+
+                if not clips_to_encode:
                     continue
-            else:
-                max_offset = wav_len - clip_samples
-                n_clips = min(clips_per_song, max_offset + 1)
-                offsets = torch.linspace(0, max_offset, n_clips).long().tolist()
 
-            # Gather every clipped (and optionally augmented) variant for this
-            # song into a single batched encode pass — one DAC forward per song
-            # instead of one per clip. Clips are all `clip_samples` long so they
-            # stack cleanly and DAC encodes the whole batch in one shot.
-            clips: list[torch.Tensor] = []
-            paths: list[Path] = []
-            for idx, off in enumerate(offsets):
-                out_path = Path(cache_dir) / f"{h}_c{idx:02d}.pt"
-                clip = wav[..., off:off + clip_samples]
-                if not out_path.exists():
-                    clips.append(clip)
-                    paths.append(out_path)
-                if augment > 0:
-                    from .augment import augment_wav
-                    import hashlib as _hl
-                    for aug_idx in range(int(augment)):
-                        aug_out_path = Path(cache_dir) / f"{h}_c{idx:02d}_a{aug_idx:02d}.pt"
-                        if aug_out_path.exists():
-                            continue
-                        aug_seed = int(_hl.md5(
-                            f"{h}_{idx}_{aug_idx}_aug".encode()).hexdigest()[:8], 16)
-                        aug_clip = augment_wav(clip, SAMPLE_RATE, aug_seed)
-                        clips.append(aug_clip)
-                        paths.append(aug_out_path)
+                ENCODE_BATCH = 30
+                for b_start in range(0, len(clips_to_encode), ENCODE_BATCH):
+                    b_end = min(b_start + ENCODE_BATCH, len(clips_to_encode))
+                    batch = torch.stack(clips_to_encode[b_start:b_end], dim=0)
+                    codes_batch = encode_audio(
+                        batch, sample_rate=sr, device=device, bandwidth=bandwidth
+                    )
+                    batch_n_q = codes_batch.shape[1]
+                    if cached_n_q is None:
+                        cached_n_q = batch_n_q
+                    elif batch_n_q != cached_n_q:
+                        raise ValueError(
+                            f"n_q mismatch: codec returned n_q={batch_n_q}, "
+                            f"cache expects n_q={cached_n_q}"
+                        )
 
-            if not clips:
-                # All variants already cached.
-                continue
+                    for stem, codes in zip(stems_to_encode[b_start:b_end], codes_batch):
+                        # Lazy-open cache.bin on the first real write.
+                        if f_out is None:
+                            f_out = open(bin_path, "ab")
+                        arr = codes.t().contiguous().numpy().astype(np.int64)  # [T, n_q]
+                        f_out.write(arr.tobytes())
+                        T = arr.shape[0]
+                        entry = {"stem": stem, "offset": offset_frames, "T": T}
+                        new_entries.append(entry)
+                        song_new_entries.append(entry)
+                        offset_frames += T
+                        total_new += 1
+                        tag = "aug" if "_a" in stem else "clip"
+                        idx_tag = stem.split("_c")[1].split("_")[0]
+                        safe_name = f_audio.name.encode('ascii', 'replace').decode('ascii')
+                        print(f"[{i+1}/{len(files)}] {tag} {idx_tag}: "
+                              f"{safe_name} -> {(batch_n_q, T)}")
+            except Exception as e:
+                    safe_name = f_audio.name.encode('ascii', 'replace').decode('ascii')
+                    print(f"skip (error): {safe_name} — {e}")
 
-            batch = torch.stack(clips, dim=0)  # [N_variants, 1, clip_samples]
-            codes_batch = encode_audio(
-                batch, sample_rate=sr, device=device, bandwidth=bandwidth
-            )  # [N_variants, n_q, T_frames]
+            # Commit after each song: flush the bin and update the index so
+            # an interrupted run can pick up where it left off.
+            if song_new_entries and f_out is not None:
+                f_out.flush()
+                all_entries = old_entries + new_entries
+                meta = {"n_q": cached_n_q, "frames": offset_frames, "files": all_entries}
+                with open(idx_path, "w") as fh:
+                    json.dump(meta, fh)
+    finally:
+        if f_out is not None:
+            f_out.close()
 
-            for path, codes in zip(paths, codes_batch):
-                torch.save(codes, path)           # [n_q, T_frames] per file
-                total_clips += 1
-                tag = "clip" if "_a" not in path.stem else "aug"
-                idx_tag = path.stem.split("_c")[1].split("_")[0]
-                print(f"[{i+1}/{len(files)}] {tag} {idx_tag}: "
-                      f"{f.name.encode('ascii', 'replace').decode('ascii')} -> {tuple(codes.shape)}")
-        except Exception as e:
-                safe_name = f.name.encode('ascii', 'replace').decode('ascii')
-                print(f"skip (error): {safe_name} — {e}")
-    print(f"Done. Cached {total_clips} clips from {len(files)} files.")
+    if total_new == 0:
+        # Clean up leftover temp files from earlier aborted runs.
+        for stale_suffix in (".bin.tmp", ".bin.final"):
+            stale = bin_path.with_suffix(stale_suffix)
+            if stale.exists():
+                stale.unlink()
+        print("All clips already cached. Nothing to do.")
+        return
+
+    size_gb = bin_path.stat().st_size / 1e9
+    all_entries = old_entries + new_entries
+    print(f"Done. Cached {total_new} new clips ({len(all_entries)} total). "
+          f"cache.bin: {size_gb:.2f} GB.")
 
 
 
@@ -198,42 +285,90 @@ class AudioCodeDataset(Dataset):
     tensor is 4*750*8 bytes = 24 KB; 210 of them = ~5 MB. Trivially fits.
     """
 
-    def __init__(self, cache_dir: str | Path = CACHE_DIR, subset: str = "all", val_size: int = 0, seed: int = 42):
+    def __init__(
+        self,
+        cache_dir: str | Path = CACHE_DIR,
+        subset: str = "all",
+        val_size: int = 0,
+        seed: int = 42,
+        cache_format: str = "auto",
+    ):
         self.cache_dir = Path(cache_dir)
-        self.files = sorted(self.cache_dir.glob("*_c*.pt"))
-        assert len(self.files) > 0, "cache is empty; run precompute_cache() first"
+
+        # ---- pick backend: packed ``cache.bin``+``cache.index.json`` (fast,
+        # memory-mapped) produced by ``precompute_cache``, or fallback to
+        # legacy per-clip ``*.pt`` files (slow reads, zero extra RAM).
+        bin_path = self.cache_dir / "cache.bin"
+        idx_path = self.cache_dir / "cache.index.json"
+        self._bin_mode = False
+        self._memmap = None
+        self._index: dict[str, tuple[int, int]] = {}
+        if cache_format in ("auto", "bin") and bin_path.exists() and idx_path.exists():
+            import json
+            with open(idx_path, "r") as fh:
+                meta = json.load(fh)
+            self._n_q = int(meta["n_q"])
+            total_frames = int(meta["frames"])
+            self._index = {
+                e["stem"]: (int(e["offset"]), int(e["T"])) for e in meta["files"]
+            }
+            self._memmap = np.memmap(
+                str(bin_path), dtype=np.int64, mode="r",
+                shape=(total_frames, self._n_q),
+            )
+            self._bin_mode = True
+            all_stems = [e["stem"] for e in meta["files"]]
+        else:
+            assert cache_format != "bin", (
+                f"cache.bin / cache.index.json not found under {cache_dir}; "
+                f"run `python -m src.dataset --audio_dir instrumentals --cache_dir {cache_dir}`"
+            )
+            all_files = sorted(self.cache_dir.glob("*_c*.pt"))
+            assert len(all_files) > 0, "cache is empty; run precompute_cache() first"
+            self._n_q = None
+            all_stems = [p.stem for p in all_files]
+
+        # ---- optional train/val split grouped by song hash (so clips from
+        # the same song never leak across splits). Works for both backends
+        # because we key the split on ``stem.split("_c")[0]``.
         if val_size > 0:
             assert subset in ("train", "val"), f"subset must be 'train' or 'val', got {subset}"
-            # Group files by song hash so clips from the same song don't leak across splits
-            songs: dict[str, list[Path]] = {}
-            for f in self.files:
-                song_id = f.stem.split("_c")[0]
-                songs.setdefault(song_id, []).append(f)
+            songs: dict[str, list[str]] = {}
+            for s in all_stems:
+                sid = s.split("_c")[0]
+                songs.setdefault(sid, []).append(s)
             song_ids = sorted(songs.keys())
-            # How many songs worth of clips to use for validation
-            val_songs = max(1, round(val_size / CLIPS_PER_SONG))
-            # Deterministic shuffle by seed so the split is reproducible
+            avg_clips_per_song = len(all_stems) / max(1, len(song_ids))
+            val_songs = max(1, round(val_size / avg_clips_per_song))
             rng = random.Random(seed)
             rng.shuffle(song_ids)
             val_song_ids = set(song_ids[:val_songs])
             if subset == "train":
-                self.files = [f for f in self.files if f.stem.split("_c")[0] not in val_song_ids]
+                subset_stems = [s for s in all_stems if s.split("_c")[0] not in val_song_ids]
             else:
-                self.files = [f for f in self.files if f.stem.split("_c")[0] in val_song_ids]
-        assert len(self.files) > 0, f"no files for subset '{subset}'"
-        # Preload all cached clip codes into GPU memory at construction time so
-        # __getitem__ is a free slice. Each cached file stores [n_q, T_frames];
-        # we transpose to [T_frames, n_q] for the parallel-head model.
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        codes_list = [torch.load(f, weights_only=True) for f in self.files]   # [n_q, T]
-        self.clips = [c.t().contiguous().to(self.device).long() for c in codes_list]  # [T, n_q]
-        self.codes = None
+                subset_stems = [s for s in all_stems if s.split("_c")[0] in val_song_ids]
+        else:
+            subset_stems = all_stems
+        assert len(subset_stems) > 0, f"no files for subset '{subset}'"
+
+        if self._bin_mode:
+            self._entries = [self._index[s] for s in subset_stems]
+            self.files = [self.cache_dir / f"{s}.pt" for s in subset_stems]
+        else:
+            stem_to_path = {p.stem: p for p in all_files}
+            self.files = [stem_to_path[s] for s in subset_stems]
+        self._subset_stems = subset_stems
 
     def __len__(self) -> int:
-        return len(self.clips)
+        return len(self._entries) if self._bin_mode else len(self.files)
 
     def __getitem__(self, idx: int) -> torch.Tensor:
-        return self.clips[idx]   # [T, n_q] long
+        if self._bin_mode:
+            off, T = self._entries[idx]
+            arr = np.array(self._memmap[off:off + T], dtype=np.int64)  # copy out of mmap
+            return torch.from_numpy(arr).long().contiguous()           # [T, n_q]
+        codes = torch.load(self.files[idx], weights_only=True)         # [n_q, T]
+        return codes.t().contiguous().long()                           # [T, n_q]
 
 
 
@@ -275,14 +410,15 @@ def collate_fn(
 def _cli() -> None:
     """CLI entry point for precomputing the encoded cache.
 
-    Usage: python -m src.dataset [--clips_per_song 8] [--audio_dir instrumentals]
+    Usage: python -m src.dataset [--max_clips 128] [--audio_dir instrumentals]
     """
     import argparse
 
     parser = argparse.ArgumentParser(description="Precompute DAC code cache")
     parser.add_argument("--audio_dir", type=str, default=AUDIO_DIR)
     parser.add_argument("--cache_dir", type=str, default=CACHE_DIR)
-    parser.add_argument("--clips_per_song", type=int, default=CLIPS_PER_SONG)
+    parser.add_argument("--max_clips", type=int, default=MAX_CLIPS,
+                        help="Safety cap: max contiguous 10s tiles per song (default: 128)")
     parser.add_argument("--bandwidth", type=float, default=LM_BANDWIDTH)
     parser.add_argument("--augment", type=int, default=0,
                         help="Number of augmented copies per clip (default: 0; "
@@ -295,7 +431,7 @@ def _cli() -> None:
         audio_dir=args.audio_dir,
         cache_dir=args.cache_dir,
         bandwidth=args.bandwidth,
-        clips_per_song=args.clips_per_song,
+        max_clips=args.max_clips,
         augment=args.augment,
         device=args.device,
     )

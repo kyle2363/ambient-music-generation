@@ -5,8 +5,16 @@ import pandas as pd
 def plot_training(csv_path="checkpoints/training_log.csv", output_path="checkpoints/training_plot.png"):
     df = pd.read_csv(csv_path)
 
+    if "lr" not in df.columns:
+        print(f"no training data yet in {csv_path}, skipping plot")
+        return
+
     train = df[df["lr"].notna()].copy()
     val = df[df["lr"].isna()].copy()
+
+    if len(train) == 0:
+        print(f"no training data yet in {csv_path}, skipping plot")
+        return
 
     fig, ax1 = plt.subplots(figsize=(10, 5))
 

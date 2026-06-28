@@ -50,7 +50,7 @@ This file documents Stage A. Stage B belongs to later phases.
   adversarial + reconstruction loss. Higher fidelity than EnCodec for music.
 - 24 kHz mono variant: stride 320 → frame rate **75 Hz** (same as EnCodec 24k).
 - Codebook size: **1024** entries per codebook (vocab id ∈ [0, 1023]).
-- We use **`n_q = 9`** (all codebooks via `n_quantizers`), which gives ~8 kbps.
+- We use **`n_q = 4`** (first 4 codebooks), which gives ~3.5 kbps.
 - License: **MIT** (code and weights) — no CC-NC restriction.
 
 ### 2.3 EnCodec (predecessor — not used for training)
@@ -87,31 +87,26 @@ code[1] = argmin_c ||(z - C0[code0]) - C1[c]||   # refines residual
 - Output shape from `model.encode(wav)` is `[B, n_q, T_frames]` of int codes.
 
 ### 3.3 Compression ratio
-At ~8 kbps with 24 kHz mono (16-bit PCM ≈ 384 kbps raw):
+At ~3.5 kbps with 24 kHz mono (16-bit PCM ≈ 384 kbps raw):
 ```
-compression ≈ 384 / 8 ≈ 48x   (vs. waveform)
+compression ≈ 384 / 3.5 ≈ 110x   (vs. waveform)
 ```
-In *token* terms: 240,000 samples → 9 × 750 = 6,750 codes for the LM.
+In *token* terms: 240,000 samples → 4 × 750 = 3,000 codes for the LM.
 
 ### 3.4 Typical context lengths (LM perspective)
-| Clip length | Frames @75Hz | Tokens with n_q=9 (delay-flat) |
+| Clip length | Frames @75Hz | Tokens with n_q=4 (parallel heads) |
 |---|---|---|
-| 5 s  | 375  | 383 × 9 = 3 447 |
-| 10 s | 750  | 758 × 9 = 6 822 |  ← our target
-| 12 s | 900  | 908 × 9 = 8 172 |  (only 20 tokens below max_seq_len=8192)
+| 5 s  | 375  | 375 |
+| 10 s | 750  | 750 |  ← our target (parallel heads predict all codebooks at once)
+| 12 s | 900  | 900 |
 
-A 22.6M‑param model fits comfortably in 16 GB VRAM with batch 8 + bf16.
+A 54M‑param model fits comfortably in 16 GB VRAM with batch 8 + bf16.
 
-### 3.5 Delay pattern (preview — used in later phases, not Phase 1)
-Imagine 3 codebooks over 4 frames:
-```
-codebook 0:  c00 c01 c02 c03
-codebook 1:       c10 c11 c12 c13   (shifted right by 1)
-codebook 2:            c20 c21 c22 c23   (shifted right by 2)
-```
-Flatten column-by-column → a single stream the LM predicts one token at a time.
-Phase 1 does NOT need this — we only do encode/decode round-trips here. It is
-documented so you understand *why* `n_q` matters for the LM's sequence length.
+### 3.5 Parallel codebook heads (our approach)
+Instead of the delay pattern, we use **parallel codebook prediction**: the model
+predicts all `n_q` codebooks at each frame simultaneously via separate LM heads.
+This keeps the sequence length equal to the frame count (750 for 10 s) and avoids
+the T×n_q expansion of the delay pattern. See `model.py` `AudioLM`.
 
 ---
 
@@ -122,17 +117,17 @@ documented so you understand *why* `n_q` matters for the LM's sequence length.
 | Codec | DAC 24 kHz mono | Better fidelity, MIT license |
 | Sample rate | 24000 Hz | Fixed; loader resamples anything |
 | Channels | mono (mean mix) | Halves data, codec is mono |
-| `n_q` (LM) | 9 | All DAC codebooks; ~8 kbps |
+| `n_q` (LM) | 4 | First 4 DAC codebooks; ~3.5 kbps |
 | Frame rate | 75 Hz | fixed by codec stride (hop 320) |
 | Codebook vocab | 1024 | fixed by codec |
-| Transformer LM | 8 layers, d_model=512, 8 heads | ~22.6M params |
+| Transformer LM | 8 layers, d_model=768, 12 heads (GQA 4 kv) | ~54M params |
 | Attention | GQA (n_kv_heads=4) | KV‑cache savings with moderate sharing |
 | FFN | SwiGLU, hidden=1365 | Modern efficient activation |
 | Norm | RMSNorm (pre‑residual) | Stable training |
 | lm_head | Untied | Not shared with token embedding |
 | RoPE theta | 10000.0 | Standard base frequency |
-| max_seq_len | 8192 | Allows 10 s (6822 tokens) + margin |
-| Target clip | 10 s | 750 frames → 6822 flat tokens |
+| max_seq_len | 8192 | Allows 10 s (750 frames) + generous margin |
+| Target clip | 10 s | 750 frames |
 | GPU | RTX 5080 16 GB | bf16, batch 8 + accum |
 
 ---
@@ -145,8 +140,8 @@ documented so you understand *why* `n_q` matters for the LM's sequence length.
   later without retraining embeddings.
 - **bf16 + torch.compile.** ~2x throughput on Ada/Blackwell GPUs.
 - **AdamW lr 3e-4, cosine, ~50k steps, grad-accum 4–8.** Single GPU friendly.
-- **Dropout 0.1, label smoothing 0.1.** Regularize a small model on a small
-  dataset to avoid memorizing a handful of songs.
+- **Dropout 0.2, label smoothing 0.1.** Regularize a moderate model on a
+  medium-sized dataset (673 songs, ~16k clips with augment) to avoid memorization.
 - **EMA (decay 0.999).** Smoothed weights for generation at eval time.
 - **No text conditioning.** Unconditional generation is the fastest path to
   "recognizable musical audio" and skips T5 entirely.
@@ -155,11 +150,10 @@ documented so you understand *why* `n_q` matters for the LM's sequence length.
 
 ## 6. Current status
 
-- [x] **Codec:** DAC 24 kHz (17 188 cached clips, n_q=9, 10 s each).
-- [x] **Transformer LM:** AudioLM, 8 layers, GQA 4 kv-heads, SwiGLU, RMSNorm,
-      untied lm_head, RoPE, max_seq_len=8192 → ~22.6M params, 24.1M with
-      n_kv_heads=4 + untied.
-- [x] **Delay pattern:** Strategy A (column‑major interleave), n_q=9.
+- [x] **Codec:** DAC 24 kHz (5 384 cached clips + augment ×2 ≈ 16k, n_q=4, 10 s each).
+- [x] **Transformer LM:** AudioLM, 8 layers, d_model=768, 12 heads, GQA 4 kv-heads,
+      SwiGLU, RMSNorm, untied lm_head, RoPE, max_seq_len=8192, dropout 0.2 → ~54M params.
+- [x] **Parallel heads:** All n_q codebooks predicted simultaneously per frame.
 - [x] **Training pipeline:** AdamW, cosine LR, EMA, bf16 + torch.compile.
 - [x] **Overfit sanity:** 100% greedy match after ~80 steps; KV‑cache identical.
 - [ ] Full generation quality needs ~50k training steps on the full dataset.

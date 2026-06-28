@@ -30,19 +30,38 @@ def load_single_flat(file_path: Path | None = None) -> tuple[torch.Tensor, str]:
 
     Returns (codes [T, n_q] long, label) where label is the source filename.
     The "flat" name is kept for compatibility — output is now [T, n_q].
+    Supports both loose ``*_c*.pt`` files and the binary cache (cache.bin).
     """
     if file_path is not None:
         path = Path(file_path)
         assert path.is_file(), f"not found: {path}"
-    else:
-        cache = Path(CACHE_DIR)
-        files = sorted(cache.glob("*_c*.pt"))
-        if not files:
-            raise FileNotFoundError(f"No .pt files in {CACHE_DIR}")
-        path = files[0]
+        codes = torch.load(path, weights_only=True)  # [n_q, T]
+        return codes.t().contiguous().long(), path.name
 
-    codes = torch.load(path, weights_only=True)  # [n_q, T]
-    return codes.t().contiguous().long(), path.name  # [T, n_q]
+    cache = Path(CACHE_DIR)
+    files = sorted(cache.glob("*_c*.pt"))
+    if files:
+        path = files[0]
+        codes = torch.load(path, weights_only=True)  # [n_q, T]
+        return codes.t().contiguous().long(), path.name
+
+    # Fall back to binary cache
+    bin_path = cache / "cache.bin"
+    idx_path = cache / "cache.index.json"
+    if not bin_path.is_file():
+        raise FileNotFoundError(f"No cache found in {CACHE_DIR}")
+
+    import json, numpy as np
+    idx = json.loads(idx_path.read_text())
+    n_q = idx["n_q"]
+    mem = np.memmap(str(bin_path), dtype=np.int64, mode="r",
+                    shape=(idx["frames"], n_q))
+    # Pick first clip
+    entry = idx["files"][0]
+    off, T = entry["offset"], entry["T"]
+    clip_arr = np.array(mem[off:off + T])  # [T, n_q]
+    label = entry["stem"]
+    return torch.from_numpy(clip_arr).long().contiguous(), label
 
 
 def overfit_train(
@@ -71,7 +90,7 @@ def overfit_train(
     for step in range(max_steps):
         # Shifted input: BOS frame + frames 0..T-2; predict frames 0..T-1.
         input_tokens = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
-        logits = model(input_tokens)                # [1, T, n_q, vocab]
+        logits = model(input_tokens, cond_codes=tokens)  # [1, T, n_q, vocab]
         loss = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
             tokens.reshape(-1),
@@ -97,6 +116,21 @@ def overfit_train(
 
 
 @torch.no_grad()
+def _greedy_codebook_ar(model: AudioLM, h: torch.Tensor,
+                        n_q: int) -> torch.Tensor:
+    """Sample all n_q codes greedily from one frame's hidden state.
+
+    ``h`` is ``[1, 1, d_model]``, returns ``[1, n_q]`` greedy codes.
+    """
+    cond = torch.full((1, 1, n_q), 0, dtype=torch.long, device=h.device)
+    for k in range(n_q):
+        logits = model.ar_heads(h, cond)                # [1, 1, n_q, vocab]
+        sampled = logits[:, 0, k].argmax(dim=-1, keepdim=True)  # [1, 1]
+        cond[:, 0, k] = sampled.squeeze(-1)
+    return cond[:, 0, :]                                 # [1, n_q]
+
+
+@torch.no_grad()
 def primed_greedy_generate(
     model: AudioLM,
     prefix_tokens: torch.Tensor,
@@ -110,40 +144,39 @@ def primed_greedy_generate(
     Returns: [num_generate, n_q] argmax-sampled codes.
     """
     model.eval()
-    pad_token = CODEBOOK_SIZE
     n_q = prefix_tokens.shape[-1]
     prefix = prefix_tokens.unsqueeze(0).to(device)    # [1, T_prefix, n_q]
-    bos_frame = torch.full((1, 1, n_q), pad_token,
+    bos_frame = torch.full((1, 1, n_q), CODEBOOK_SIZE,
                            dtype=prefix.dtype, device=device)
 
     if use_cache:
-        # Prime: feed BOS, then every prefix frame through the cache.
-        logits, past_kvs = model(bos_frame, past_kvs=[])
+        # Prime cache with BOS + all prefix frames.
+        h, past_kvs = model.body_forward(bos_frame, past_kvs=[])
         for t in range(prefix.shape[1]):
-            logits, past_kvs = model(prefix[:, t:t + 1, :], past_kvs=past_kvs)
+            h, past_kvs = model.body_forward(prefix[:, t:t + 1, :],
+                                             past_kvs=past_kvs)
 
-        generated: list[torch.Tensor] = []
-        next_codes = logits[:, -1, :].argmax(dim=-1)   # [1, n_q]
-        generated.append(next_codes)
+        frame = _greedy_codebook_ar(model, h, n_q)
+        generated = [frame]
 
         for _ in range(num_generate - 1):
-            next_input = next_codes.unsqueeze(1)         # [1, 1, n_q]
-            logits, past_kvs = model(next_input, past_kvs=past_kvs)
-            next_codes = logits[:, -1, :].argmax(dim=-1)
-            generated.append(next_codes)
+            next_input = frame.unsqueeze(1)
+            h, past_kvs = model.body_forward(next_input, past_kvs=past_kvs)
+            frame = _greedy_codebook_ar(model, h, n_q)
+            generated.append(frame)
 
-        return torch.cat(generated, dim=0)               # [num_generate, n_q]
+        return torch.cat(generated, dim=0)              # [num_generate, n_q]
     else:
-        # Recompute the whole prefix each step.
-        full = torch.cat([bos_frame, prefix], dim=1)    # [1, 1+T_prefix, n_q]
+        full = torch.cat([bos_frame, prefix], dim=1)   # [1, 1+T_prefix, n_q]
         generated: list[torch.Tensor] = []
         for _ in range(num_generate):
-            logits = model(full)                        # [1, T, n_q, vocab]
-            next_codes = logits[:, -1, :].argmax(dim=-1)  # [1, n_q]
-            generated.append(next_codes)
-            full = torch.cat([full, next_codes.unsqueeze(1)], dim=1)
+            h = model.body_forward(full)                # [1, T, d_model]
+            h_last = h[:, -1:]
+            frame = _greedy_codebook_ar(model, h_last, n_q)
+            generated.append(frame)
+            full = torch.cat([full, frame.unsqueeze(1)], dim=1)
 
-        return torch.cat(generated, dim=0)               # [num_generate, n_q]
+        return torch.cat(generated, dim=0)              # [num_generate, n_q]
 
 
 def run_overfit(

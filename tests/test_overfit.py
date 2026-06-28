@@ -47,7 +47,7 @@ def test_overfit_loss_decreases():
     model.eval()
     with torch.no_grad():
         inp = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
-        logits_init = model(inp)
+        logits_init = model(inp, cond_codes=tokens)
         loss_init = F.cross_entropy(
             logits_init.reshape(-1, logits_init.size(-1)),
             tokens.reshape(-1),
@@ -60,7 +60,7 @@ def test_overfit_loss_decreases():
     model.train()
     for step in range(1500):
         inp = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
-        logits = model(inp)
+        logits = model(inp, cond_codes=tokens)
         loss = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)),
             tokens.reshape(-1),
