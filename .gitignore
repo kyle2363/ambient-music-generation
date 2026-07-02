@@ -19,7 +19,11 @@ data/
 
 # Checkpoints & training artifacts
 checkpoints/
+checkpoints_*/
 *.pt
+
+# Profiling / throwaway scripts
+bench/
 
 # logs
 *.log
