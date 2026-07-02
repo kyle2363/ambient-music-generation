@@ -54,6 +54,7 @@ from torch.utils.data import DataLoader
 
 from .model import AudioLM, ModelConfig, lm_loss, weighted_lm_loss
 from .model import CoarseToFineAudioLM
+from .latent_ae import LatentAE, LatentAEConfig, ae_loss
 from .dataset import (
     AudioCodeDataset,
     CACHE_DIR,
@@ -102,6 +103,8 @@ class TrainConfig:
     mode: str = "single"
     coarse_codebooks: int = 2
     fine_codebooks: int = 4
+    ae_latent_dim: int = 512
+    ae_kl_beta: float = 1e-4
 
 
 # ============================================================================
@@ -163,6 +166,24 @@ def train_step(
     return loss
 
 
+def train_step_ae(
+    model: LatentAE,
+    tokens: torch.Tensor,
+    mask: torch.Tensor,
+    pad_token: int,
+    label_smooth: float,
+    kl_beta: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Train one autoencoder step (reconstruction, not next-frame)."""
+    logits, mu, logvar = model(tokens)
+    targets = tokens.masked_fill(~mask.unsqueeze(-1), pad_token)
+    total, ce, kl = ae_loss(
+        logits, targets, mu, logvar,
+        kl_beta=kl_beta,
+        ignore_index=pad_token,
+        label_smoothing=label_smooth,
+    )
+    return total, ce, kl
 
 
 # ============================================================================
@@ -249,7 +270,10 @@ def train(config: TrainConfig) -> None:
     torch.manual_seed(config.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    if config.mode == "two_stage":
+    if config.mode == "ae":
+        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta)
+        raw_model = LatentAE(ae_cfg).to(device)
+    elif config.mode == "two_stage":
         coarse_cfg = ModelConfig(n_codebooks=config.coarse_codebooks)
         fine_cfg = ModelConfig(
             n_codebooks=config.fine_codebooks,
@@ -268,8 +292,8 @@ def train(config: TrainConfig) -> None:
     else:
         raw_model = AudioLM(ModelConfig()).to(device)
 
-    n_cb = raw_model.config.n_codebooks
-    if len(config.codebook_weights) != n_cb:
+    n_cb = raw_model.n_codebooks if config.mode == "ae" else raw_model.config.n_codebooks
+    if config.mode != "ae" and len(config.codebook_weights) != n_cb:
         raise ValueError(
             f"codebook_weights has {len(config.codebook_weights)} values "
             f"but model has {n_cb} codebooks; "
@@ -278,6 +302,7 @@ def train(config: TrainConfig) -> None:
 
     resume_step = 0
     best_val_loss = float("inf")
+    n_cb = raw_model.n_codebooks if config.mode == "ae" else raw_model.config.n_codebooks
     if config.resume:
         import sys as _sys
         torch.serialization.add_safe_globals([TrainConfig])
@@ -340,7 +365,9 @@ def train(config: TrainConfig) -> None:
 
     ema_model = None
     if config.use_ema:
-        if config.mode == "two_stage":
+        if config.mode == "ae":
+            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta)).to(device)
+        elif config.mode == "two_stage":
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
             ema_model = AudioLM(ModelConfig()).to(device)
@@ -383,10 +410,19 @@ def train(config: TrainConfig) -> None:
             if device == "cuda":
                 torch.compiler.cudagraph_mark_step_begin()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
-                loss = train_step(model, tokens, mask,
-                                pad_token=CODEBOOK_SIZE,
-                                label_smooth=config.label_smooth,
-                                codebook_weights=config.codebook_weights)
+                if config.mode == "ae":
+                    total_loss, ce_loss, kl_loss = train_step_ae(
+                        model, tokens, mask,
+                        pad_token=CODEBOOK_SIZE,
+                        label_smooth=config.label_smooth,
+                        kl_beta=config.ae_kl_beta,
+                    )
+                    loss = total_loss
+                else:
+                    loss = train_step(model, tokens, mask,
+                                    pad_token=CODEBOOK_SIZE,
+                                    label_smooth=config.label_smooth,
+                                    codebook_weights=config.codebook_weights)
             (loss / config.grad_accum).backward()
             running_loss += loss.detach()
 
@@ -408,7 +444,10 @@ def train(config: TrainConfig) -> None:
 
         step += 1
         pbar.update(1)
-        pbar.set_postfix(loss=f"{avg_loss:.4f}", lr=f"{lr:.2e}")
+        if config.mode == "ae":
+            pbar.set_postfix(loss=f"{avg_loss:.4f}", ce=f"{ce_loss:.4f}", kl=f"{kl_loss:.2e}", lr=f"{lr:.2e}")
+        else:
+            pbar.set_postfix(loss=f"{avg_loss:.4f}", lr=f"{lr:.2e}")
 
         if step % 100 == 0:
             if config.log_csv:
@@ -426,29 +465,40 @@ def train(config: TrainConfig) -> None:
             eval_model.eval()
 
             val_loss_total = 0.0
-            per_cb_total = [0.0] * raw_model.config.n_codebooks
+            per_cb_total = [0.0] * n_cb
             val_batches = 0
             for val_tokens, val_mask in val_loader:
                 val_tokens = val_tokens.to(device)
                 val_mask = val_mask.to(device)
-                B, T, n_q = val_tokens.shape
-                bos_frame = torch.full(
-                    (B, 1, n_q), CODEBOOK_SIZE,
-                    dtype=val_tokens.dtype, device=device,
-                )
-                input_tokens = torch.cat([bos_frame, val_tokens[:, :-1, :]], dim=1)
                 with torch.no_grad():
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
-                        logits = eval_model(input_tokens, cond_codes=val_tokens)
-                        targets = val_tokens.masked_fill(
-                            ~val_mask.unsqueeze(-1), CODEBOOK_SIZE
-                        )
-                        vloss = weighted_lm_loss(
-                            logits, targets, weights=list(config.codebook_weights),
-                            ignore_index=CODEBOOK_SIZE,
-                            label_smoothing=config.label_smooth,
-                        )
-                        for k in range(n_q):
+                        if config.mode == "ae":
+                            logits, mu, logvar = eval_model(val_tokens)
+                            targets = val_tokens.masked_fill(~val_mask.unsqueeze(-1), CODEBOOK_SIZE)
+                            vtotal, vce, vkl = ae_loss(
+                                logits, targets, mu, logvar,
+                                kl_beta=config.ae_kl_beta,
+                                ignore_index=CODEBOOK_SIZE,
+                                label_smoothing=config.label_smooth,
+                            )
+                            vloss = vtotal
+                        else:
+                            B, T, n_q = val_tokens.shape
+                            bos_frame = torch.full(
+                                (B, 1, n_q), CODEBOOK_SIZE,
+                                dtype=val_tokens.dtype, device=device,
+                            )
+                            input_tokens = torch.cat([bos_frame, val_tokens[:, :-1, :]], dim=1)
+                            logits = eval_model(input_tokens, cond_codes=val_tokens)
+                            targets = val_tokens.masked_fill(
+                                ~val_mask.unsqueeze(-1), CODEBOOK_SIZE
+                            )
+                            vloss = weighted_lm_loss(
+                                logits, targets, weights=list(config.codebook_weights),
+                                ignore_index=CODEBOOK_SIZE,
+                                label_smoothing=config.label_smooth,
+                            )
+                        for k in range(n_cb):
                             cb_loss = F.cross_entropy(
                                 logits[:, :, k].reshape(-1, logits.size(-1)),
                                 targets[:, :, k].reshape(-1),
@@ -485,7 +535,7 @@ def train(config: TrainConfig) -> None:
             plot_path = Path(config.out_dir) / "training_plot.png"
             plot_training(csv_path=config.log_csv, output_path=str(plot_path))
 
-            if config.eval_generate:
+            if config.eval_generate and config.mode != "ae":
                 try:
                     wav = generate_audio(eval_model, seconds=config.eval_seconds,
                                          device=device, use_cache=True)
@@ -501,6 +551,9 @@ def train(config: TrainConfig) -> None:
                 if config.mode == "two_stage":
                     ckpt_save = {"coarse": raw_model.coarse.state_dict(),
                                  "fine": raw_model.fine.state_dict(),
+                                 "step": step, "val_loss": val_loss, "config": config}
+                elif config.mode == "ae":
+                    ckpt_save = {"model": raw_model.state_dict(),
                                  "step": step, "val_loss": val_loss, "config": config}
                 else:
                     ckpt_save = {"model": raw_model.state_dict(),
@@ -562,8 +615,12 @@ def _cli() -> None:
                         default=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
                         help="Per-codebook loss weights (n_codebooks floats)")
     parser.add_argument("--mode", type=str, default="single",
-                        choices=["single", "two_stage"],
-                        help="'single' = AudioLM (Phase A), 'two_stage' = CoarseToFine (Phase B)")
+                        choices=["single", "two_stage", "ae"],
+                        help="'single'=AudioLM, 'two_stage'=CoarseToFine, 'ae'=LatentAE")
+    parser.add_argument("--ae_latent_dim", type=int, default=512,
+                        help="Latent AE: latent dimension (default 512)")
+    parser.add_argument("--ae_kl_beta", type=float, default=1e-4,
+                        help="Latent AE: KL loss weight (default 1e-4)")
     parser.add_argument("--coarse_codebooks", type=int, default=2,
                         help="Number of coarse codebooks (two-stage mode, default 2)")
     parser.add_argument("--fine_codebooks", type=int, default=4,
@@ -584,6 +641,8 @@ def _cli() -> None:
         mode=args.mode,
         coarse_codebooks=args.coarse_codebooks,
         fine_codebooks=args.fine_codebooks,
+        ae_latent_dim=args.ae_latent_dim,
+        ae_kl_beta=args.ae_kl_beta,
     )
     train(config)
 
