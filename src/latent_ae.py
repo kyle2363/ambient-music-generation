@@ -1,8 +1,8 @@
 """
 latent_ae.py — Latent Autoencoder for DAC code sequences.
 
-Maps [B, T, 6] discrete DAC tokens → continuous latent [B, T/4, 512]
-→ reconstructed [B, T, 6, vocab] logits.  4× temporal compression.
+Maps [B, T, 6] discrete DAC tokens → continuous latent [B, T/2, 768]
+→ reconstructed [B, T, 6, vocab] logits.  2× temporal compression.
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ class LatentAEConfig:
     vocab_size: int = CODEBOOK_SIZE + 1   # 1025  (1024 codes + 1 BOS/PAD)
     n_codebooks: int = LM_N_CODEBOOKS     # 6
     d_model: int = 768
-    latent_dim: int = 512
-    downsample: int = 4                   # 4× temporal compression
+    latent_dim: int = 768
+    downsample: int = 2                   # 2× temporal compression
     kl_beta: float = 1e-4
     dropout: float = 0.05
 
@@ -67,10 +67,10 @@ class ResBlock1D(nn.Module):
 # ---------------------------------------------------------------------------
 
 class DownsampleBlock(nn.Module):
-    def __init__(self, d_model: int):
+    def __init__(self, d_model: int, stride: int = 2):
         super().__init__()
         self.block = ResBlock1D(d_model)
-        self.down = nn.Conv1d(d_model, d_model, 3, stride=2, padding=1, bias=False)
+        self.down = nn.Conv1d(d_model, d_model, 3, stride=stride, padding=1, bias=False) if stride > 1 else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.block(x)
@@ -79,9 +79,12 @@ class DownsampleBlock(nn.Module):
 
 
 class UpsampleBlock(nn.Module):
-    def __init__(self, d_model: int):
+    def __init__(self, d_model: int, stride: int = 2):
         super().__init__()
-        self.up = nn.ConvTranspose1d(d_model, d_model, 4, stride=2, padding=1, bias=False)
+        if stride > 1:
+            self.up = nn.ConvTranspose1d(d_model, d_model, 4, stride=stride, padding=1, bias=False)
+        else:
+            self.up = nn.Identity()
         self.block = ResBlock1D(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -95,7 +98,7 @@ class UpsampleBlock(nn.Module):
 # ---------------------------------------------------------------------------
 
 class LatentAE(nn.Module):
-    """Discrete-token autoencoder with 4× temporal compression.
+    """Discrete-token autoencoder with configurable temporal compression.
 
     Parameters
     ----------
@@ -109,7 +112,7 @@ class LatentAE(nn.Module):
         logits : [B, T, n_q, vocab_size]
         mu : [B, T', latent_dim]
         logvar : [B, T', latent_dim]
-        where T' ≈ T / 4
+        where T' ≈ T / downsample
     """
 
     def __init__(self, config: LatentAEConfig):
@@ -122,16 +125,20 @@ class LatentAE(nn.Module):
         self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
 
         # --- Encoder ---
+        N_BLOCKS = 2
+        n_down = int(math.log2(config.downsample))
+        enc_strides = [2] * n_down + [1] * (N_BLOCKS - n_down)
         self.enc_blocks = nn.ModuleList([
-            DownsampleBlock(config.d_model) for _ in range(2)
+            DownsampleBlock(config.d_model, stride=s) for s in enc_strides
         ])
         self.enc_norm = ConvRMSNorm(config.d_model)
         self.latent_proj = nn.Linear(config.d_model, 2 * config.latent_dim)
 
         # --- Decoder ---
         self.latent_unproj = nn.Linear(config.latent_dim, config.d_model)
+        dec_strides = [1] * (N_BLOCKS - n_down) + [2] * n_down
         self.dec_blocks = nn.ModuleList([
-            UpsampleBlock(config.d_model) for _ in range(2)
+            UpsampleBlock(config.d_model, stride=s) for s in dec_strides
         ])
         self.dec_norm = ConvRMSNorm(config.d_model)
         self.heads = nn.ModuleList([
@@ -152,10 +159,10 @@ class LatentAE(nn.Module):
         x = x.transpose(1, 2)                           # [B, d, T]
 
         for block in self.enc_blocks:
-            x = block(x)                                # [B, d, T/4]
+            x = block(x)                                # [B, d, T/downsample]
 
-        x = self.enc_norm(x).transpose(1, 2)           # [B, T/4, d]
-        stats = self.latent_proj(x)                     # [B, T/4, 2*latent_dim]
+        x = self.enc_norm(x).transpose(1, 2)           # [B, T/downsample, d]
+        stats = self.latent_proj(x)                     # [B, T/downsample, 2*latent_dim]
         mu, logvar = stats.chunk(2, dim=-1)
 
         # Reparameterise
@@ -169,8 +176,8 @@ class LatentAE(nn.Module):
     # -------------------------------------------------------------------
 
     def decode(self, z: torch.Tensor, T_target: int | None = None) -> torch.Tensor:
-        x = self.latent_unproj(z)                       # [B, T/4, d]
-        x = x.transpose(1, 2)                           # [B, d, T/4]
+        x = self.latent_unproj(z)                       # [B, T/downsample, d]
+        x = x.transpose(1, 2)                           # [B, d, T/downsample]
 
         for block in self.dec_blocks:
             x = block(x)                                # [B, d, T]
@@ -213,6 +220,7 @@ def ae_loss(
     kl_beta: float = 1e-4,
     ignore_index: int = CODEBOOK_SIZE,
     label_smoothing: float = 0.05,
+    codebook_weights: tuple | list | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Combined cross-entropy + KL loss for the latent autoencoder.
 
@@ -222,6 +230,7 @@ def ae_loss(
     targets : [B, T, n_q]   (pad positions = ignore_index)
     mu : [B, T', latent_dim]
     logvar : [B, T', latent_dim]
+    codebook_weights : length-n_q tuple/list of per-codebook CE weights (default: equal)
 
     Returns
     -------
@@ -236,7 +245,8 @@ def ae_loss(
             ignore_index=ignore_index,
             label_smoothing=label_smoothing,
         )
-        ce_total = ce_total + ce
+        w = codebook_weights[k] if codebook_weights is not None else 1.0
+        ce_total = ce_total + w * ce
     ce_loss = ce_total / n_q
 
     # KL (Gaussian prior)

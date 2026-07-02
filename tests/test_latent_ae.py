@@ -18,7 +18,7 @@ def test_shapes():
     tokens = torch.randint(0, cfg.vocab_size, (B, T, cfg.n_codebooks))
 
     logits, mu, logvar = ae(tokens)
-    T_latent = T // 4
+    T_latent = T // cfg.downsample
 
     assert logits.shape == (B, T, cfg.n_codebooks, cfg.vocab_size), f"logits shape: {logits.shape}"
     assert mu.shape == (B, T_latent, cfg.latent_dim), f"mu shape: {mu.shape}"
@@ -38,8 +38,8 @@ def test_variable_length():
 
     assert logits_s.shape[1] == 20
     assert logits_l.shape[1] == 48
-    assert mu_s.shape[1] == 5   # ceil(20/4) = 5
-    assert mu_l.shape[1] == 12  # ceil(48/4) = 12
+    assert mu_s.shape[1] == 10   # ceil(20/downsample) = 10
+    assert mu_l.shape[1] == 24   # ceil(48/downsample) = 24
 
 
 def test_loss_no_nan():

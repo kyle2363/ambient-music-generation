@@ -32,6 +32,8 @@ Run training:
     Run training (6-codebook two-stage):
     .\\.venv\\Scripts\\python.exe -m src.train --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --max_steps 50000 --codebook_weights 1.0 1.5 2.0 2.5 3.0 3.5
 
+    python -m src.train --mode ae --batch_size 8 --grad_accum 4 --max_steps 20000 --out_dir checkpoints_ae
+
 Run the test:
     .\\.venv\\Scripts\\python.exe -m pytest tests/test_train.py -s
 ============================================================================
@@ -103,8 +105,10 @@ class TrainConfig:
     mode: str = "single"
     coarse_codebooks: int = 2
     fine_codebooks: int = 4
-    ae_latent_dim: int = 512
+    ae_latent_dim: int = 768
     ae_kl_beta: float = 1e-4
+    ae_kl_warmup_steps: int = 5000
+    ae_downsample: int = 2
 
 
 # ============================================================================
@@ -173,6 +177,7 @@ def train_step_ae(
     pad_token: int,
     label_smooth: float,
     kl_beta: float = 1e-4,
+    codebook_weights: tuple | list | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Train one autoencoder step (reconstruction, not next-frame)."""
     logits, mu, logvar = model(tokens)
@@ -182,6 +187,7 @@ def train_step_ae(
         kl_beta=kl_beta,
         ignore_index=pad_token,
         label_smoothing=label_smooth,
+        codebook_weights=codebook_weights,
     )
     return total, ce, kl
 
@@ -271,7 +277,7 @@ def train(config: TrainConfig) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if config.mode == "ae":
-        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta)
+        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample)
         raw_model = LatentAE(ae_cfg).to(device)
     elif config.mode == "two_stage":
         coarse_cfg = ModelConfig(n_codebooks=config.coarse_codebooks)
@@ -366,7 +372,7 @@ def train(config: TrainConfig) -> None:
     ema_model = None
     if config.use_ema:
         if config.mode == "ae":
-            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta)).to(device)
+            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample)).to(device)
         elif config.mode == "two_stage":
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
@@ -411,11 +417,13 @@ def train(config: TrainConfig) -> None:
                 torch.compiler.cudagraph_mark_step_begin()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
                 if config.mode == "ae":
+                    current_kl_beta = min(config.ae_kl_beta, config.ae_kl_beta * (step / config.ae_kl_warmup_steps))
                     total_loss, ce_loss, kl_loss = train_step_ae(
                         model, tokens, mask,
                         pad_token=CODEBOOK_SIZE,
                         label_smooth=config.label_smooth,
-                        kl_beta=config.ae_kl_beta,
+                        kl_beta=current_kl_beta,
+                        codebook_weights=config.codebook_weights,
                     )
                     loss = total_loss
                 else:
@@ -473,13 +481,15 @@ def train(config: TrainConfig) -> None:
                 with torch.no_grad():
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
                         if config.mode == "ae":
+                            current_kl_beta = min(config.ae_kl_beta, config.ae_kl_beta * (step / config.ae_kl_warmup_steps))
                             logits, mu, logvar = eval_model(val_tokens)
                             targets = val_tokens.masked_fill(~val_mask.unsqueeze(-1), CODEBOOK_SIZE)
                             vtotal, vce, vkl = ae_loss(
                                 logits, targets, mu, logvar,
-                                kl_beta=config.ae_kl_beta,
+                                kl_beta=current_kl_beta,
                                 ignore_index=CODEBOOK_SIZE,
                                 label_smoothing=config.label_smooth,
+                                codebook_weights=config.codebook_weights,
                             )
                             vloss = vtotal
                         else:
@@ -621,6 +631,10 @@ def _cli() -> None:
                         help="Latent AE: latent dimension (default 512)")
     parser.add_argument("--ae_kl_beta", type=float, default=1e-4,
                         help="Latent AE: KL loss weight (default 1e-4)")
+    parser.add_argument("--ae_kl_warmup_steps", type=int, default=5000,
+                        help="Linear warmup steps for KL beta (default 5000)")
+    parser.add_argument("--ae_downsample", type=int, default=2,
+                        help="Latent AE temporal compression factor: 2 or 4 (default 2)")
     parser.add_argument("--coarse_codebooks", type=int, default=2,
                         help="Number of coarse codebooks (two-stage mode, default 2)")
     parser.add_argument("--fine_codebooks", type=int, default=4,
@@ -643,6 +657,8 @@ def _cli() -> None:
         fine_codebooks=args.fine_codebooks,
         ae_latent_dim=args.ae_latent_dim,
         ae_kl_beta=args.ae_kl_beta,
+        ae_kl_warmup_steps=args.ae_kl_warmup_steps,
+        ae_downsample=args.ae_downsample,
     )
     train(config)
 
