@@ -54,9 +54,24 @@ def test_load_checkpoint_roundtrip(tmp_path):
 
 def test_load_two_stage_checkpoint(tmp_path):
     """Two-stage checkpoint saved by train.py mode='two_stage': coarse+fine keys."""
-    model = CoarseToFineAudioLM()
+    n_coarse, n_fine = 2, 2
+    coarse_cfg = ModelConfig(n_codebooks=n_coarse)
+    fine_cfg = ModelConfig(
+        n_codebooks=n_fine,
+        d_model=coarse_cfg.d_model,
+        n_heads=coarse_cfg.n_heads,
+        n_kv_heads=coarse_cfg.n_kv_heads,
+        n_layers=coarse_cfg.n_layers // 2,
+        d_ff=coarse_cfg.d_ff,
+        dropout=coarse_cfg.dropout,
+        max_seq_len=coarse_cfg.max_seq_len,
+        vocab_size=coarse_cfg.vocab_size,
+        rope_theta=coarse_cfg.rope_theta,
+        tie_weights=coarse_cfg.tie_weights,
+    )
+    model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg)
     model.eval()
-    train_cfg = TrainConfig(mode="two_stage")
+    train_cfg = TrainConfig(mode="two_stage", coarse_codebooks=n_coarse, fine_codebooks=n_fine)
     path = tmp_path / "two_stage.pt"
     torch.save({
         "coarse": model.coarse.state_dict(),
@@ -68,6 +83,29 @@ def test_load_two_stage_checkpoint(tmp_path):
     assert hasattr(loaded, "coarse"), "loaded model should have .coarse"
     assert hasattr(loaded, "fine"), "loaded model should have .fine"
     assert loaded.config.n_codebooks == 4
+
+    # Also test 6-codebook two-stage (coarse=2 + fine=4)
+    n_coarse2, n_fine2 = 2, 4
+    coarse_cfg2 = ModelConfig(n_codebooks=n_coarse2)
+    fine_cfg2 = ModelConfig(
+        n_codebooks=n_fine2, d_model=coarse_cfg2.d_model,
+        n_heads=coarse_cfg2.n_heads, n_kv_heads=coarse_cfg2.n_kv_heads,
+        n_layers=coarse_cfg2.n_layers // 2, d_ff=coarse_cfg2.d_ff,
+        dropout=coarse_cfg2.dropout, max_seq_len=coarse_cfg2.max_seq_len,
+        vocab_size=coarse_cfg2.vocab_size, rope_theta=coarse_cfg2.rope_theta,
+        tie_weights=coarse_cfg2.tie_weights,
+    )
+    model2 = CoarseToFineAudioLM(coarse_config=coarse_cfg2, fine_config=fine_cfg2)
+    model2.eval()
+    train_cfg2 = TrainConfig(mode="two_stage", coarse_codebooks=n_coarse2, fine_codebooks=n_fine2)
+    path2 = tmp_path / "two_stage_6cb.pt"
+    torch.save({
+        "coarse": model2.coarse.state_dict(),
+        "fine": model2.fine.state_dict(),
+        "step": 100, "config": train_cfg2,
+    }, path2)
+    loaded2 = load_checkpoint(str(path2), device="cpu")
+    assert loaded2.config.n_codebooks == 6
 
 
 def test_load_checkpoint_missing_model_key(tmp_path):

@@ -41,7 +41,7 @@ def build_ui() -> gr.Blocks:
                 seconds_slider = gr.Slider(
                     1, 30, value=10, step=0.5,
                     label="Seconds",
-                    info="Max depends on model's max_seq_len (~19s for default config)."
+                    info="Max depends on model's max_seq_len (~109s for default config)."
                 )
                 temp_slider = gr.Slider(
                     0.0, 2.0, value=1.0, step=0.05,
@@ -57,6 +57,11 @@ def build_ui() -> gr.Blocks:
                     0, 1024, value=0, step=1,
                     label="Top-k",
                     info="0 = disabled. Keep only the top-k most likely tokens."
+                )
+                rep_penalty_slider = gr.Slider(
+                    1.0, 2.0, value=1.0, step=0.05,
+                    label="Repetition penalty",
+                    info=">1.0 discourages repeated tokens (1.0 = disabled)."
                 )
                 seed_input = gr.Number(
                     value=None, label="Seed (blank = random)", precision=0,
@@ -105,6 +110,7 @@ def build_ui() -> gr.Blocks:
             temperature,
             top_k,
             top_p,
+            rep_penalty,
             seed,
             device,
             progress=gr.Progress(),
@@ -129,6 +135,7 @@ def build_ui() -> gr.Blocks:
                     top_p=top_p,
                     seed=seed,
                     device=device,
+                    rep_penalty=rep_penalty,
                 )
             except Exception as e:
                 return None, f"Generation failed: {e}"
@@ -149,6 +156,7 @@ def build_ui() -> gr.Blocks:
                 temp_slider,
                 topk_slider,
                 topp_slider,
+                rep_penalty_slider,
                 seed_input,
                 device_radio,
             ],

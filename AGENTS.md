@@ -6,14 +6,14 @@ CUDA 12.6). All commands below run from the repo root on Windows.
 
 ## Trust the code, not the docs
 
-`ARCHITECTURE_OVERVIEW.md`, the top docstrings of `src/dataset.py` and
-`src/generate.py`, and the `encodec` line in `requirements.txt` describe an
-**earlier, rejected design** (delay-pattern-flatten token stream, `n_q=9`,
-`d_model=512`, ~24M params). They do **not** match the running code. Trust
-`src/` as the source of truth.
+The top docstrings of `src/dataset.py` and `src/generate.py`, and the `encodec`
+line in `requirements.txt` describe an **earlier, rejected design** (delay-pattern-
+flatten token stream, `n_q=9`, `d_model=512`, ~24M params). They do **not** match
+the running code. Trust `src/` as the source of truth. The single authoritative
+architecture reference is `architecture.md`.
 
 Actual architecture (verified in `src/`):
-- Codec is **DAC** 24 kHz mono, `LM_N_CODEBOOKS = 4` codebooks
+- Codec is **DAC** 24 kHz mono, `LM_N_CODEBOOKS = 6` codebooks
   (`src/encode.py:21`). Frame rate 75 Hz, vocab 1024 (+1 → `CODEBOOK_SIZE=1024`
   is also the BOS/PAD id).
 - LM uses **parallel codebook heads**, not delay-pattern flattening:
@@ -22,7 +22,7 @@ Actual architecture (verified in `src/`):
   with `# noqa` "for tools/round-trip scripts" and is **not** in the
   train/generate path.
 - `ModelConfig` defaults (`src/model.py`): `d_model=768`, `n_heads=12`,
-  `n_kv_heads=4` (GQA), `n_layers=8`, `d_ff=3072`, `dropout=0.1`,
+  `n_kv_heads=4` (GQA), `n_layers=8`, `d_ff=3072`, `dropout=0.05`,
   `max_seq_len=8192`, untied `lm_head`, RMSNorm, RoPE, SwiGLU.
 
 ## Setup
@@ -57,7 +57,7 @@ CLI defaults differ from `TrainConfig` dataclass defaults: CLI
 
 - bf16 autocast; `torch.compile(mode="default")` (use `--no-compile` to debug).
   "default" is intentional — "reduce-overhead" breaks on variable seq lengths.
-- `DataLoader(num_workers=0)` (Windows-safe). Train split `drop_last=True`.
+- `DataLoader(num_workers=2, prefetch_factor=2)`. Train split `drop_last=True`.
 - EMA on (`ema_decay=0.999`); `label_smooth=0.05`; `save_every=2000`;
   `eval_every=1000`; `val_size=336`; `max_steps=50000`; `warmup_steps=2000`;
   cosine LR from `3e-4` to `0.1×` floor; grad clip `max_norm=1.0`.

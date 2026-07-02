@@ -510,11 +510,11 @@ class FineAudioLM(nn.Module):
 class CoarseToFineAudioLM(nn.Module):
     """Two-stage coarse-to-fine model.
 
-    Stage 1 (``.coarse``): ``AudioLM(n_codebooks=2)`` — predicts cb0, cb1.
-    Stage 2 (``.fine``): ``FineAudioLM(n_codebooks=2)`` — predicts cb2, cb3,
+    Stage 1 (``.coarse``): ``AudioLM(n_codebooks=k)`` — predicts cb0..cb(k-1).
+    Stage 2 (``.fine``): ``FineAudioLM(n_codebooks=m)`` — predicts remaining codebooks,
     conditioned on coarse hidden via prefix-prompt.
 
-    The wrapper ``forward`` returns ``[B, T, 4, vocab]`` for training.
+    The wrapper ``forward`` returns ``[B, T, n_codebooks, vocab]`` for training.
     Generation code accesses ``.coarse`` and ``.fine`` directly.
     """
 
@@ -542,7 +542,7 @@ class CoarseToFineAudioLM(nn.Module):
                                 coarse_d_model=coarse_config.d_model)
         compat = ModelConfig(
             vocab_size=coarse_config.vocab_size,
-            n_codebooks=4,
+            n_codebooks=coarse_config.n_codebooks + fine_config.n_codebooks,
             d_model=coarse_config.d_model,
             n_heads=coarse_config.n_heads,
             n_kv_heads=coarse_config.n_kv_heads,

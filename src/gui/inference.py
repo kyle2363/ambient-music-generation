@@ -39,7 +39,24 @@ def load_checkpoint(path: str | Path, device: str = "cpu", use_ema: bool = False
 
     ckpt = torch.load(path, map_location=device)
     if "coarse" in ckpt:
-        model = CoarseToFineAudioLM().to(device)
+        train_cfg = ckpt.get("config", None)
+        n_coarse = train_cfg.coarse_codebooks if train_cfg else 2
+        n_fine = train_cfg.fine_codebooks if train_cfg else 4
+        coarse_cfg = ModelConfig(n_codebooks=n_coarse)
+        fine_cfg = ModelConfig(
+            n_codebooks=n_fine,
+            d_model=coarse_cfg.d_model,
+            n_heads=coarse_cfg.n_heads,
+            n_kv_heads=coarse_cfg.n_kv_heads,
+            n_layers=coarse_cfg.n_layers // 2,
+            d_ff=coarse_cfg.d_ff,
+            dropout=coarse_cfg.dropout,
+            max_seq_len=coarse_cfg.max_seq_len,
+            vocab_size=coarse_cfg.vocab_size,
+            rope_theta=coarse_cfg.rope_theta,
+            tie_weights=coarse_cfg.tie_weights,
+        )
+        model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         if use_ema and "ema_model" in ckpt:
             sd = ckpt["ema_model"]
             if any(k.startswith("_orig_mod.") for k in sd):
@@ -68,6 +85,7 @@ def run_generate(
     top_p: float = 0.9,
     seed: int | None = None,
     device: str = "cpu",
+    rep_penalty: float = 1.0,
 ) -> np.ndarray:
     n_q = model.config.n_codebooks
     n_frames = int(seconds * FRAME_RATE)
@@ -89,6 +107,7 @@ def run_generate(
         top_k=top_k,
         top_p=top_p,
         device=device,
+        rep_penalty=rep_penalty,
     )
     wav = wav.squeeze(0).cpu().numpy().astype(np.float32)
     return wav

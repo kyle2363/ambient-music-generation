@@ -106,13 +106,32 @@ def apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
     return logits
 
 
+def apply_repetition_penalty(logits: torch.Tensor,
+                              generated_tokens: torch.Tensor | None,
+                              penalty: float) -> torch.Tensor:
+    """Divide logits of already-generated tokens by *penalty* to discourage repetition.
+
+    *penalty* > 1.0 = penalize (discourage repeats).  1.0 = no effect.
+    *generated_tokens* is a 1D long tensor of token ids seen so far in this
+    codebook.
+    """
+    if penalty == 1.0 or generated_tokens is None or generated_tokens.numel() == 0:
+        return logits
+    mask = torch.zeros_like(logits, dtype=torch.bool)
+    mask[..., generated_tokens] = True
+    return torch.where(mask, logits / penalty, logits)
+
+
 
 # ============================================================================
 #  Sample helpers
 # ============================================================================
 def _sample_logits(logits: torch.Tensor, temperature: float,
-                   top_k: int, top_p: int) -> torch.Tensor:
+                   top_k: int, top_p: int,
+                   generated_tokens: torch.Tensor | None = None,
+                   rep_penalty: float = 1.0) -> torch.Tensor:
     """Sample from a single codebook distribution ``[B, vocab]`` -> ``[B, 1]``."""
+    logits = apply_repetition_penalty(logits, generated_tokens, rep_penalty)
     logits = apply_temperature(logits, temperature)
     logits = apply_top_k(logits, top_k)
     logits = apply_top_p(logits, top_p)
@@ -135,18 +154,22 @@ def _sample_one_frame(
     top_p: int,
     device: str,
     cond: torch.Tensor | None = None,
+    past_codes: torch.Tensor | None = None,
+    rep_penalty: float = 1.0,
 ) -> torch.Tensor:
     """Sample all ``n_q`` codes of one frame.
 
     ``h``: ``[1, 1, d_model]``  — hidden state for this frame.
     ``model``: any object with ``.ar_heads(h, cond) -> [B, T, n_q, vocab]``.
+    ``past_codes``: ``[1, T_gen, n_q]`` codes generated in previous frames.
     Returns ``[1, n_q]`` sampled codes.
     """
     if cond is None:
         cond = torch.full((1, 1, n_q), 0, dtype=torch.long, device=device)
     for k in range(n_q):
         logits = model.ar_heads(h, cond)
-        sampled = _sample_logits(logits[:, 0, k], temperature, top_k, top_p)
+        gen_k = past_codes[..., k] if past_codes is not None else None
+        sampled = _sample_logits(logits[:, 0, k], temperature, top_k, top_p, gen_k, rep_penalty)
         cond[:, 0, k] = sampled.squeeze(-1)
     return cond[:, 0, :]
 
@@ -164,12 +187,14 @@ def _sample_single(
     top_p: float,
     device: str,
     use_cache: bool,
+    rep_penalty: float = 1.0,
 ) -> torch.Tensor:
     bos_frame = torch.full((1, 1, n_q), CODEBOOK_SIZE, dtype=torch.long, device=device)
     generated: list[torch.Tensor] = []
 
-    def _sf(h):
-        return _sample_one_frame(h, model, n_q, temperature, top_k, top_p, device)
+    def _sf(h, past_codes=None):
+        return _sample_one_frame(h, model, n_q, temperature, top_k, top_p, device,
+                                 past_codes=past_codes, rep_penalty=rep_penalty)
 
     if use_cache:
         h, past_kvs = model.body_forward(bos_frame, past_kvs=[])
@@ -178,7 +203,8 @@ def _sample_single(
         for _ in range(n_frames - 1):
             next_input = frame.unsqueeze(1)
             h, past_kvs = model.body_forward(next_input, past_kvs=past_kvs)
-            frame = _sf(h)
+            past_codes = torch.stack(generated, dim=1)
+            frame = _sf(h, past_codes=past_codes)
             generated.append(frame)
         out = torch.stack(generated, dim=1)
         return out[0].t().contiguous()
@@ -187,7 +213,8 @@ def _sample_single(
     for _ in range(n_frames):
         full = torch.cat(full_seq, dim=1)
         h = model.body_forward(full)
-        frame = _sf(h[:, -1:])
+        past_codes = torch.cat(full_seq[1:], dim=1) if len(full_seq) > 1 else None
+        frame = _sf(h[:, -1:], past_codes=past_codes)
         generated.append(frame)
         full_seq.append(frame.unsqueeze(1))
     out = torch.cat(full_seq[1:], dim=1)
@@ -206,21 +233,24 @@ def _sample_two_stage(
     top_p: float,
     device: str,
     use_cache: bool,
+    rep_penalty: float = 1.0,
 ) -> torch.Tensor:
     coarse = model.coarse
     fine = model.fine
     coarse.eval()
     fine.eval()
 
-    dummy = 0
+    n_coarse = coarse.n_codebooks
+    n_fine = fine.n_codebooks
 
-    # ---- Stage 1: coarse (cb0, cb1) ----
-    bos_c = torch.full((1, 1, 2), CODEBOOK_SIZE, dtype=torch.long, device=device)
+    # ---- Stage 1: coarse (first n_coarse codebooks) ----
+    bos_c = torch.full((1, 1, n_coarse), CODEBOOK_SIZE, dtype=torch.long, device=device)
     coarse_codes: list[torch.Tensor] = []
     coarse_hiddens: list[torch.Tensor] = []
 
-    def _sf_coarse(h):
-        return _sample_one_frame(h, coarse, 2, temperature, top_k, top_p, device)
+    def _sf_coarse(h, past_codes=None):
+        return _sample_one_frame(h, coarse, n_coarse, temperature, top_k, top_p, device,
+                                 past_codes=past_codes, rep_penalty=rep_penalty)
 
     if use_cache:
         h, kvs_c = coarse.body_forward(bos_c, past_kvs=[])
@@ -229,7 +259,8 @@ def _sample_two_stage(
         coarse_hiddens.append(h)
         for _ in range(n_frames - 1):
             h, kvs_c = coarse.body_forward(frame.unsqueeze(1), past_kvs=kvs_c)
-            frame = _sf_coarse(h)
+            past_coarse = torch.stack(coarse_codes, dim=1)
+            frame = _sf_coarse(h, past_codes=past_coarse)
             coarse_codes.append(frame)
             coarse_hiddens.append(h)
     else:
@@ -238,20 +269,22 @@ def _sample_two_stage(
             full = torch.cat(full_c, dim=1)
             h = coarse.body_forward(full)
             h_last = h[:, -1:]
-            frame = _sf_coarse(h_last)
+            past_coarse = torch.cat(full_c[1:], dim=1) if len(full_c) > 1 else None
+            frame = _sf_coarse(h_last, past_codes=past_coarse)
             coarse_codes.append(frame)
             coarse_hiddens.append(h_last)
             full_c.append(frame.unsqueeze(1))
 
-    coarse_out = torch.stack(coarse_codes, dim=1)          # [1, n_frames, 2]
+    coarse_out = torch.stack(coarse_codes, dim=1)          # [1, n_frames, n_coarse]
     coarse_hidden_all = torch.cat(coarse_hiddens, dim=1)   # [1, n_frames, d]
 
-    # ---- Stage 2: fine (cb2, cb3) ----
-    bos_f = torch.full((1, 1, 2), CODEBOOK_SIZE, dtype=torch.long, device=device)
+    # ---- Stage 2: fine (remaining n_fine codebooks) ----
+    bos_f = torch.full((1, 1, n_fine), CODEBOOK_SIZE, dtype=torch.long, device=device)
     fine_codes: list[torch.Tensor] = []
 
-    def _sf_fine(h):
-        return _sample_one_frame(h, fine, 2, temperature, top_k, top_p, device)
+    def _sf_fine(h, past_codes=None):
+        return _sample_one_frame(h, fine, n_fine, temperature, top_k, top_p, device,
+                                 past_codes=past_codes, rep_penalty=rep_penalty)
 
     if use_cache:
         prefix_kvs = fine.prime_prefix(coarse_hidden_all)
@@ -260,7 +293,8 @@ def _sample_two_stage(
         fine_codes.append(frame)
         for _ in range(n_frames - 1):
             h, kvs_f = fine.body_forward(frame.unsqueeze(1), past_kvs=kvs_f)
-            frame = _sf_fine(h)
+            past_fine = torch.stack(fine_codes, dim=1)
+            frame = _sf_fine(h, past_codes=past_fine)
             fine_codes.append(frame)
     else:
         full_f = [bos_f]
@@ -268,15 +302,15 @@ def _sample_two_stage(
             full = torch.cat(full_f, dim=1)
             h = fine.body_forward(full, coarse_hidden=coarse_hidden_all)
             h_last = h[:, -1:]
-            frame = _sf_fine(h_last)
+            past_fine = torch.cat(full_f[1:], dim=1) if len(full_f) > 1 else None
+            frame = _sf_fine(h_last, past_codes=past_fine)
             fine_codes.append(frame)
             full_f.append(frame.unsqueeze(1))
 
-    fine_out = torch.stack(fine_codes, dim=1)              # [1, n_frames, 2]
+    fine_out = torch.stack(fine_codes, dim=1)              # [1, n_frames, n_fine]
 
-    # Interleave: [cb0, cb1, cb2, cb3] per frame
-    out = torch.cat([coarse_out, fine_out], dim=2)         # [1, n_frames, 4]
-    return out[0].t().contiguous()                         # [4, n_frames]
+    out = torch.cat([coarse_out, fine_out], dim=2)         # [1, n_frames, n_coarse+n_fine]
+    return out[0].t().contiguous()                         # [n_coarse+n_fine, n_frames]
 
 
 # ============================================================================
@@ -292,6 +326,7 @@ def sample(
     top_p: float = 0.9,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     use_cache: bool = True,
+    rep_penalty: float = 1.0,
 ) -> torch.Tensor:
     """Generate ``n_frames`` frames.
 
@@ -299,12 +334,14 @@ def sample(
     (two-stage).  Returns a ``[n_q, n_frames]`` long tensor.
     """
     if isinstance(model, CoarseToFineAudioLM):
-        assert n_q == 4, "CoarseToFineAudioLM only supports n_q=4"
+        assert n_q == model.config.n_codebooks, (
+            f"CoarseToFineAudioLM expects n_q={model.config.n_codebooks}, got {n_q}"
+        )
         return _sample_two_stage(
-            model, n_frames, temperature, top_k, top_p, device, use_cache,
+            model, n_frames, temperature, top_k, top_p, device, use_cache, rep_penalty,
         )
     return _sample_single(
-        model, n_frames, n_q, temperature, top_k, top_p, device, use_cache,
+        model, n_frames, n_q, temperature, top_k, top_p, device, use_cache, rep_penalty,
     )
 
 
@@ -320,13 +357,18 @@ def generate_audio(
     top_p: float = 0.9,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     use_cache: bool = True,
+    rep_penalty: float = 1.0,
+    n_decode_codebooks: int | None = None,
 ) -> torch.Tensor:
     n_frames = int(seconds * FRAME_RATE)
     codes = sample(
         model, n_frames, n_q=n_q, temperature=temperature,
         top_k=top_k, top_p=top_p, device=device, use_cache=use_cache,
+        rep_penalty=rep_penalty,
     )  # [n_q, n_frames]
     codes = codes.unsqueeze(0).clamp(0, CODEBOOK_SIZE - 1)   # [1, n_q, n_frames]
+    if n_decode_codebooks is not None:
+        codes = codes[:, :n_decode_codebooks]                 # [1, K, n_frames]
     wav = decode_audio(codes, sample_rate=24000, device=device)
     return wav
 
@@ -355,7 +397,7 @@ def _cli() -> None:
        --device (default "cuda if available else cpu")
        --seed (optional, for reproducibility)
     3. Load checkpoint:
-         ckpt = torch.load(args.checkpoint, map_location=args.device)
+    ckpt = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
          config = ckpt["config"]   # ModelConfig
          model = AudioLM(config).to(args.device)
          model.load_state_dict(ckpt["model"])
@@ -367,6 +409,12 @@ def _cli() -> None:
     7. print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
     """
     import argparse
+    import sys as _sys
+
+    # Checkpoint unpickling: TrainConfig is pickled as __main__.TrainConfig.
+    from .train import TrainConfig as _TrainConfig
+    torch.serialization.add_safe_globals([(_TrainConfig, "__main__.TrainConfig"), _TrainConfig])
+    setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", _TrainConfig)
 
     parser = argparse.ArgumentParser(description="Generate audio from trained AudioLM")
     parser.add_argument("--checkpoint", required=True, type=str)
@@ -375,22 +423,52 @@ def _cli() -> None:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top_k", type=int, default=0)
     parser.add_argument("--top_p", type=float, default=0.9)
+    parser.add_argument("--repetition_penalty", type=float, default=1.0,
+                        help="Penalize repeated tokens (1.0=disabled, >1.0=discourage)")
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--use_ema", action="store_true",
                         help="Use EMA weights if available in checkpoint")
+    parser.add_argument("--n_decode_codebooks", type=int, default=None,
+                        help="Decode with only the first N codebooks "
+                             "(all codebooks are still sampled to keep the model in-distribution). "
+                             "e.g. 2 to remove noisy high codebooks.")
     args = parser.parse_args()
 
     ckpt = torch.load(args.checkpoint, map_location=args.device)
     config = ckpt["config"]
     if "coarse" in ckpt:
-        from .model import CoarseToFineAudioLM
-        model = CoarseToFineAudioLM().to(args.device)
+        n_coarse = config.coarse_codebooks if hasattr(config, "coarse_codebooks") else 2
+        # Infer fine codebook count from the fine module's state dict
+        # (handles old checkpoints whose TrainConfig lacks fine_codebooks)
+        fine_lm_keys = [k for k in ckpt["fine"] if k.startswith("lm_heads.")]
+        if fine_lm_keys:
+            n_fine = max(int(k.split(".")[1]) for k in fine_lm_keys) + 1
+        else:
+            n_fine = config.fine_codebooks if hasattr(config, "fine_codebooks") else 4
+        coarse_cfg = ModelConfig(n_codebooks=n_coarse)
+        fine_cfg = ModelConfig(
+            n_codebooks=n_fine,
+            d_model=coarse_cfg.d_model,
+            n_heads=coarse_cfg.n_heads,
+            n_kv_heads=coarse_cfg.n_kv_heads,
+            n_layers=coarse_cfg.n_layers // 2,
+            d_ff=coarse_cfg.d_ff,
+            dropout=coarse_cfg.dropout,
+            max_seq_len=coarse_cfg.max_seq_len,
+            vocab_size=coarse_cfg.vocab_size,
+            rope_theta=coarse_cfg.rope_theta,
+            tie_weights=coarse_cfg.tie_weights,
+        )
+        model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(args.device)
         model.coarse.load_state_dict(ckpt["coarse"])
         if args.use_ema and "ema_model" in ckpt:
-            model.coarse.load_state_dict(ckpt["ema_model"]["coarse"])
-            model.fine.load_state_dict(ckpt["ema_model"]["fine"])
+            ema_sd = ckpt["ema_model"]
+            coarse_sd = {k.replace("coarse.", "", 1): v for k, v in ema_sd.items() if k.startswith("coarse.")}
+            fine_sd = {k.replace("fine.", "", 1): v for k, v in ema_sd.items() if k.startswith("fine.")}
+            model.coarse.load_state_dict(coarse_sd)
+            model.fine.load_state_dict(fine_sd)
             print("using EMA weights (two-stage)")
         else:
             model.fine.load_state_dict(ckpt["fine"])
@@ -407,8 +485,12 @@ def _cli() -> None:
     if args.seed is not None:
         torch.manual_seed(args.seed)
 
-    wav = generate_audio(model, seconds=args.seconds, temperature=args.temperature,
-                         top_k=args.top_k, top_p=args.top_p, device=args.device)
+    n_q = model.config.n_codebooks
+    wav = generate_audio(model, seconds=args.seconds, n_q=n_q,
+                         temperature=args.temperature, top_k=args.top_k,
+                         top_p=args.top_p, device=args.device,
+                         rep_penalty=args.repetition_penalty,
+                         n_decode_codebooks=args.n_decode_codebooks)
     save_audio(wav, args.out, sample_rate=24000)
     print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
 

@@ -12,7 +12,7 @@
 # torch        -> installed separately (see header), CUDA 12.6 build
 # torchaudio   -> installed separately (see header)
 
-encodec>=0.1.1        # facebookresearch/encodec — our audio tokenizer
+dac>=1.0.0            # Descript Audio Codec — our audio tokenizer
 librosa>=0.10.1       # robust audio loading / resampling fallback
 soundfile>=0.12.1     # backend for librosa + writing wav
 numpy>=1.24

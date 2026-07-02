@@ -72,24 +72,25 @@ def precompute_cache(
     bandwidth: float = LM_BANDWIDTH,
     clip_seconds: float = CLIP_SECONDS,
     max_clips: int = MAX_CLIPS,
-    augment: int = 0,
+    augment: int = 2,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> None:
-    """Encode every audio file into DAC codes via contiguous 10-second tiles.
+    """Encode every audio file into DAC codes via 10-second tiles.
 
-    Writes a flat ``cache.bin`` (int64 memmap) + ``cache.index.json`` directly
+    Writes a flat ``cache.bin`` (int16 memmap) + ``cache.index.json`` directly
     (no per-clip ``.pt`` files).  Idempotent: re-running skips clips whose stem
     is already recorded in the index.
 
     For each .mp3/.wav/.flac file found recursively:
       1. load_audio -> wav [1, T]
-      2. Tile the song into contiguous non-overlapping 10-second clips
-         (e.g. a 120s song -> 12 clips, a 60s song -> 6 clips).
+      2. Trim leading silence (librosa.effects.trim, top_db=40) then peak-normalize to 0.99.
+      3. For long songs with more than *max_clips* tiles, space clip offsets evenly
+         across the full song instead of only taking the first N tiles.
          Short songs (< 10 s) are padded and contribute 1 clip if >= 5 s.
-         Clips capped at *max_clips* for abnormally long songs.
-      3. encode_audio with bandwidth=LM_BANDWIDTH -> codes [1, n_q, T_frames]
-      4. Append raw [T, n_q] int64 rows to cache.bin.
-      5. Update cache.index.json with per-clip (stem, offset, T) entries.
+      4. Skip near-silent clips (RMS < 1e-4).
+      5. encode_audio with bandwidth=LM_BANDWIDTH -> codes [1, n_q, T_frames]
+      6. Append raw [T, n_q] int16 rows to cache.bin.
+      7. Update cache.index.json with per-clip (stem, offset, T) entries.
     """
     import hashlib
     import json
@@ -101,21 +102,23 @@ def precompute_cache(
     existing_stems: set[str] = set()
     offset_frames = 0
     cached_n_q: int | None = None
+    cached_dtype: str = "int16"
     old_entries: list[dict] = []
 
     if idx_path.exists():
         with open(idx_path, "r") as fh:
             meta = json.load(fh)
         cached_n_q = meta["n_q"]
+        cached_dtype = meta.get("dtype", "int64")
         old_entries = meta["files"]
         existing_stems = {e["stem"] for e in old_entries}
         offset_frames = meta["frames"]
         if not bin_path.exists():
             raise RuntimeError("cache.index.json exists but cache.bin is missing — corrupt cache")
-        expected_bytes = offset_frames * cached_n_q * 8
+        elem_size = np.dtype(cached_dtype).itemsize
+        expected_bytes = offset_frames * cached_n_q * elem_size
         actual_bytes = bin_path.stat().st_size
         if actual_bytes > expected_bytes:
-            # Truncate trailing garbage from an interrupted previous run.
             with open(bin_path, "r+b") as f:
                 f.truncate(expected_bytes)
             print(f"Truncated cache.bin from {actual_bytes} to {expected_bytes} bytes "
@@ -143,6 +146,21 @@ def precompute_cache(
             try:
                 h = hashlib.md5(str(f_audio).encode()).hexdigest()[:16]
                 wav, sr = load_audio(f_audio, sample_rate=SAMPLE_RATE)
+
+                # Trim leading silence.
+                import librosa
+                wav_np = wav.cpu().numpy().squeeze(0)
+                wav_trimmed, _ = librosa.effects.trim(wav_np, top_db=40)
+                if wav_trimmed.shape[-1] < clip_samples * 0.5:
+                    print(f"skip (too short after trim): {f_audio.name}")
+                    continue
+                wav = torch.from_numpy(wav_trimmed).unsqueeze(0)
+
+                # Peak-normalize to 0.99.
+                peak = wav.abs().max()
+                if peak > 0:
+                    wav = wav / peak * 0.99
+
                 wav_len = wav.shape[-1]
 
                 if wav_len < clip_samples:
@@ -155,15 +173,27 @@ def precompute_cache(
                         print(f"skip (too short): {f_audio.name}")
                         continue
                 else:
-                    n_clips = wav_len // clip_samples
-                    n_clips = min(n_clips, max_clips)
-                    offsets = list(range(0, n_clips * clip_samples, clip_samples))
+                    n_total = wav_len // clip_samples
+                    n_clips = min(n_total, max_clips)
+                    if n_total <= max_clips:
+                        offsets = list(range(0, n_clips * clip_samples, clip_samples))
+                    else:
+                        if n_clips == 1:
+                            offsets = [0]
+                        else:
+                            stride = (wav_len - clip_samples) / (n_clips - 1)
+                            offsets = [round(i * stride) for i in range(n_clips)]
 
                 clips_to_encode: list[torch.Tensor] = []
                 stems_to_encode: list[str] = []
                 for idx, off in enumerate(offsets):
                     stem = f"{h}_c{idx:02d}"
                     clip = wav[..., off:off + clip_samples]
+
+                    # Skip near-silent clips.
+                    if clip.square().mean().sqrt().item() < 1e-4:
+                        continue
+
                     if stem not in existing_stems:
                         clips_to_encode.append(clip)
                         stems_to_encode.append(stem)
@@ -183,7 +213,7 @@ def precompute_cache(
                 if not clips_to_encode:
                     continue
 
-                ENCODE_BATCH = 30
+                ENCODE_BATCH = 34
                 for b_start in range(0, len(clips_to_encode), ENCODE_BATCH):
                     b_end = min(b_start + ENCODE_BATCH, len(clips_to_encode))
                     batch = torch.stack(clips_to_encode[b_start:b_end], dim=0)
@@ -203,7 +233,7 @@ def precompute_cache(
                         # Lazy-open cache.bin on the first real write.
                         if f_out is None:
                             f_out = open(bin_path, "ab")
-                        arr = codes.t().contiguous().numpy().astype(np.int64)  # [T, n_q]
+                        arr = codes.t().contiguous().numpy().astype(np.int16)  # [T, n_q]
                         f_out.write(arr.tobytes())
                         T = arr.shape[0]
                         entry = {"stem": stem, "offset": offset_frames, "T": T}
@@ -225,7 +255,7 @@ def precompute_cache(
             if song_new_entries and f_out is not None:
                 f_out.flush()
                 all_entries = old_entries + new_entries
-                meta = {"n_q": cached_n_q, "frames": offset_frames, "files": all_entries}
+                meta = {"n_q": cached_n_q, "dtype": "int16", "frames": offset_frames, "files": all_entries}
                 with open(idx_path, "w") as fh:
                     json.dump(meta, fh)
     finally:
@@ -312,8 +342,9 @@ class AudioCodeDataset(Dataset):
             self._index = {
                 e["stem"]: (int(e["offset"]), int(e["T"])) for e in meta["files"]
             }
+            np_dtype = np.dtype(meta.get("dtype", "int64"))
             self._memmap = np.memmap(
-                str(bin_path), dtype=np.int64, mode="r",
+                str(bin_path), dtype=np_dtype, mode="r",
                 shape=(total_frames, self._n_q),
             )
             self._bin_mode = True
@@ -420,8 +451,8 @@ def _cli() -> None:
     parser.add_argument("--max_clips", type=int, default=MAX_CLIPS,
                         help="Safety cap: max contiguous 10s tiles per song (default: 128)")
     parser.add_argument("--bandwidth", type=float, default=LM_BANDWIDTH)
-    parser.add_argument("--augment", type=int, default=0,
-                        help="Number of augmented copies per clip (default: 0; "
+    parser.add_argument("--augment", type=int, default=2,
+                        help="Number of augmented copies per clip (default: 2; "
                              "each augmented copy roughly doubles encode time)")
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")

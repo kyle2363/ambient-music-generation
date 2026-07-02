@@ -27,6 +27,11 @@ Run training:
 
     .\\.venv\\Scripts\\python.exe -m src.train --mode two_stage --max_steps 50000 --lr_floor 0.01 --codebook_weights 1.0 1.5 2.0 2.5
 
+    .\\.venv\\Scripts\\python.exe -m src.train --resume checkpoints_6cb_twostage\\lm_best.pt --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --batch_size 8 --grad_accum 4 --max_steps 22000 --codebook_weights 1.0 1.5 2.0 2.5 3.0 3.5 --out_dir checkpoints_6cb_twostage
+
+    Run training (6-codebook two-stage):
+    .\\.venv\\Scripts\\python.exe -m src.train --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --max_steps 50000 --codebook_weights 1.0 1.5 2.0 2.5 3.0 3.5
+
 Run the test:
     .\\.venv\\Scripts\\python.exe -m pytest tests/test_train.py -s
 ============================================================================
@@ -92,9 +97,11 @@ class TrainConfig:
     num_workers: int = 2
     prefetch_factor: int = 2
     no_compile: bool = False
-    codebook_weights: tuple = (1.0, 1.5, 2.0, 2.5)
+    codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
     lr_floor: float = 0.01
     mode: str = "single"
+    coarse_codebooks: int = 2
+    fine_codebooks: int = 4
 
 
 # ============================================================================
@@ -243,9 +250,31 @@ def train(config: TrainConfig) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if config.mode == "two_stage":
-        raw_model = CoarseToFineAudioLM().to(device)
+        coarse_cfg = ModelConfig(n_codebooks=config.coarse_codebooks)
+        fine_cfg = ModelConfig(
+            n_codebooks=config.fine_codebooks,
+            d_model=coarse_cfg.d_model,
+            n_heads=coarse_cfg.n_heads,
+            n_kv_heads=coarse_cfg.n_kv_heads,
+            n_layers=coarse_cfg.n_layers // 2,
+            d_ff=coarse_cfg.d_ff,
+            dropout=coarse_cfg.dropout,
+            max_seq_len=coarse_cfg.max_seq_len,
+            vocab_size=coarse_cfg.vocab_size,
+            rope_theta=coarse_cfg.rope_theta,
+            tie_weights=coarse_cfg.tie_weights,
+        )
+        raw_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
     else:
         raw_model = AudioLM(ModelConfig()).to(device)
+
+    n_cb = raw_model.config.n_codebooks
+    if len(config.codebook_weights) != n_cb:
+        raise ValueError(
+            f"codebook_weights has {len(config.codebook_weights)} values "
+            f"but model has {n_cb} codebooks; "
+            f"pass --codebook_weights with {n_cb} floats"
+        )
 
     resume_step = 0
     best_val_loss = float("inf")
@@ -312,7 +341,7 @@ def train(config: TrainConfig) -> None:
     ema_model = None
     if config.use_ema:
         if config.mode == "two_stage":
-            ema_model = CoarseToFineAudioLM().to(device)
+            ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
             ema_model = AudioLM(ModelConfig()).to(device)
         if config.resume and "ema_model" in ckpt:
@@ -529,12 +558,16 @@ def _cli() -> None:
                         help="Disable torch.compile (use eager mode)")
     parser.add_argument("--lr_floor", type=float, default=0.01,
                         help="LR floor as fraction of peak (default 0.01)")
-    parser.add_argument("--codebook_weights", type=float, nargs=4,
-                        default=[1.0, 1.5, 2.0, 2.5],
-                        help="Per-codebook loss weights (4 floats)")
+    parser.add_argument("--codebook_weights", type=float, nargs="+",
+                        default=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                        help="Per-codebook loss weights (n_codebooks floats)")
     parser.add_argument("--mode", type=str, default="single",
                         choices=["single", "two_stage"],
                         help="'single' = AudioLM (Phase A), 'two_stage' = CoarseToFine (Phase B)")
+    parser.add_argument("--coarse_codebooks", type=int, default=2,
+                        help="Number of coarse codebooks (two-stage mode, default 2)")
+    parser.add_argument("--fine_codebooks", type=int, default=4,
+                        help="Number of fine codebooks (two-stage mode, default 4)")
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -549,6 +582,8 @@ def _cli() -> None:
         lr_floor=args.lr_floor,
         codebook_weights=tuple(args.codebook_weights),
         mode=args.mode,
+        coarse_codebooks=args.coarse_codebooks,
+        fine_codebooks=args.fine_codebooks,
     )
     train(config)
 
