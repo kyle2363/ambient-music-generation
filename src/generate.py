@@ -31,6 +31,9 @@ import torch
 import torch.nn.functional as F
 
 from .model import AudioLM, ModelConfig, CoarseToFineAudioLM
+from .dit import DiT, DiTConfig
+from .latent_ae import LatentAE, LatentAEConfig
+from .scheduler import karras_sigmas, dpmpp_2m_karras
 from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS, FRAME_RATE, decode_audio, save_audio
 
 
@@ -372,6 +375,61 @@ def generate_audio(
     wav = decode_audio(codes, sample_rate=24000, device=device)
     return wav
 
+
+# ============================================================================
+#  Diffusion sampling
+# ============================================================================
+@torch.no_grad()
+def sample_diffusion(
+    dit: DiT,
+    ae: LatentAE,
+    latent_scale: float,
+    seconds: float = 10.0,
+    n_steps: int = 30,
+    sigma_max: float = 80.0,
+    sigma_min: float = 0.002,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+) -> torch.Tensor:
+    """Sample a latent from the diffusion model.
+
+    Returns ``[B=1, T_latent, latent_dim]`` clean latent *z*.
+    (Caller passes it to ``decode_from_z`` for the full audio pipeline.)
+    """
+    T_frames = int(seconds * FRAME_RATE)
+    T_latent = (T_frames + ae.config.downsample - 1) // ae.config.downsample
+    latent_dim = ae.config.latent_dim
+    shape = (1, T_latent, latent_dim)
+
+    sigmas = karras_sigmas(n_steps, sigma_min=sigma_min, sigma_max=sigma_max, device=device)
+    z_norm = dpmpp_2m_karras(dit, shape, sigmas, device=device)
+    z = z_norm * latent_scale  # un-scale to AE latent space
+    return z
+
+
+@torch.no_grad()
+def decode_from_z(
+    z: torch.Tensor,
+    ae: LatentAE,
+    seconds: float | None = None,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+) -> torch.Tensor:
+    """Decode a latent ``[1, T_latent, latent_dim]`` to waveform ``[T]``.
+
+    If *seconds* is given the target frame count = ``int(seconds * 75)``;
+    otherwise uses the latent's existing T.
+    """
+    ae = ae.to(device)
+    ae.eval()
+    if seconds is not None:
+        T_target = int(seconds * FRAME_RATE)
+    else:
+        T_target = None
+    logits = ae.decode(z, T_target=T_target)
+    codes = logits.argmax(dim=-1)                           # [1, T, n_q]
+    codes = codes[0].t().contiguous()                       # [n_q, T]
+    codes = codes.unsqueeze(0)                               # [1, n_q, T]
+    wav = decode_audio(codes, sample_rate=24000, device=device)
+    return wav
 
 
 # ============================================================================
