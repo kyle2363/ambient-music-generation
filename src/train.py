@@ -109,6 +109,7 @@ class TrainConfig:
     ae_kl_beta: float = 1e-4
     ae_kl_warmup_steps: int = 5000
     ae_downsample: int = 2
+    ae_d_model: int = 1024
 
 
 # ============================================================================
@@ -277,7 +278,7 @@ def train(config: TrainConfig) -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if config.mode == "ae":
-        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample)
+        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model)
         raw_model = LatentAE(ae_cfg).to(device)
     elif config.mode == "two_stage":
         coarse_cfg = ModelConfig(n_codebooks=config.coarse_codebooks)
@@ -372,7 +373,7 @@ def train(config: TrainConfig) -> None:
     ema_model = None
     if config.use_ema:
         if config.mode == "ae":
-            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample)).to(device)
+            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model)).to(device)
         elif config.mode == "two_stage":
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
@@ -635,6 +636,8 @@ def _cli() -> None:
                         help="Linear warmup steps for KL beta (default 5000)")
     parser.add_argument("--ae_downsample", type=int, default=2,
                         help="Latent AE temporal compression factor: 2 or 4 (default 2)")
+    parser.add_argument("--ae_d_model", type=int, default=1024,
+                        help="Latent AE hidden dimension (default 1024)")
     parser.add_argument("--coarse_codebooks", type=int, default=2,
                         help="Number of coarse codebooks (two-stage mode, default 2)")
     parser.add_argument("--fine_codebooks", type=int, default=4,
@@ -659,6 +662,7 @@ def _cli() -> None:
         ae_kl_beta=args.ae_kl_beta,
         ae_kl_warmup_steps=args.ae_kl_warmup_steps,
         ae_downsample=args.ae_downsample,
+        ae_d_model=args.ae_d_model,
     )
     train(config)
 

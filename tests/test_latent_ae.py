@@ -106,7 +106,7 @@ def test_param_count():
     ae = LatentAE(cfg)
     n = ae.num_params()
     print(f"LatentAE params: {n/1e6:.2f}M")
-    assert 10e6 < n < 30e6, f"Param count {n/1e6:.2f}M outside [10M, 30M]"
+    assert 30e6 < n < 80e6, f"Param count {n/1e6:.2f}M outside [30M, 80M]"
 
 
 def test_decode_reconstruct():

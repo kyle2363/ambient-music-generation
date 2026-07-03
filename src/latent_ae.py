@@ -21,7 +21,7 @@ from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS
 class LatentAEConfig:
     vocab_size: int = CODEBOOK_SIZE + 1   # 1025  (1024 codes + 1 BOS/PAD)
     n_codebooks: int = LM_N_CODEBOOKS     # 6
-    d_model: int = 768
+    d_model: int = 1024
     latent_dim: int = 768
     downsample: int = 2                   # 2× temporal compression
     kl_beta: float = 1e-4
