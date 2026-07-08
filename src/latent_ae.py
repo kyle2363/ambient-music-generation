@@ -21,11 +21,12 @@ from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS
 class LatentAEConfig:
     vocab_size: int = CODEBOOK_SIZE + 1   # 1025  (1024 codes + 1 BOS/PAD)
     n_codebooks: int = LM_N_CODEBOOKS     # 6
-    d_model: int = 1024
-    latent_dim: int = 768
+    d_model: int = 1280
+    latent_dim: int = 1024
     downsample: int = 2                   # 2× temporal compression
     kl_beta: float = 1e-4
     dropout: float = 0.05
+    n_blocks: int = 2                      # number of ResBlocks per encoder/decoder side
 
 
 # ---------------------------------------------------------------------------
@@ -125,9 +126,8 @@ class LatentAE(nn.Module):
         self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
 
         # --- Encoder ---
-        N_BLOCKS = 2
         n_down = int(math.log2(config.downsample))
-        enc_strides = [2] * n_down + [1] * (N_BLOCKS - n_down)
+        enc_strides = [2] * n_down + [1] * (config.n_blocks - n_down)
         self.enc_blocks = nn.ModuleList([
             DownsampleBlock(config.d_model, stride=s) for s in enc_strides
         ])
@@ -136,7 +136,7 @@ class LatentAE(nn.Module):
 
         # --- Decoder ---
         self.latent_unproj = nn.Linear(config.latent_dim, config.d_model)
-        dec_strides = [1] * (N_BLOCKS - n_down) + [2] * n_down
+        dec_strides = [1] * (config.n_blocks - n_down) + [2] * n_down
         self.dec_blocks = nn.ModuleList([
             UpsampleBlock(config.d_model, stride=s) for s in dec_strides
         ])

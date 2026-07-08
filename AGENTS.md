@@ -1,8 +1,9 @@
 # AGENTS.md
 
-Mini audio-generation model: DAC tokenizer (frozen) + a parallel-codebook-head
-Transformer LM (trained). Single Python package, single consumer GPU (RTX 5080 /
-CUDA 12.6). All commands below run from the repo root on Windows.
+Mini audio-generation model: DAC tokenizer (frozen) + multiple training backends
+(parallel-codebook AR, coarse-to-fine AR, latent autoencoder, diffusion Transformer).
+Single Python package, single consumer GPU (RTX 5080 / CUDA 12.6). All commands
+below run from the repo root on Windows.
 
 ## Trust the code, not the docs
 
@@ -24,6 +25,9 @@ Actual architecture (verified in `src/`):
 - `ModelConfig` defaults (`src/model.py`): `d_model=768`, `n_heads=12`,
   `n_kv_heads=4` (GQA), `n_layers=8`, `d_ff=3072`, `dropout=0.05`,
   `max_seq_len=8192`, untied `lm_head`, RMSNorm, RoPE, SwiGLU.
+- Four training modes (`src/train.py --mode`): `single` (AR),
+  `two_stage` (coarse→fine AR), `ae` (latent autoencoder),
+  `diffusion` (DiT in latent space).
 
 ## Setup
 
@@ -43,10 +47,20 @@ Always invoke via the project venv interpreter so imports resolve:
   `python -m src.dataset --audio_dir instrumentals --cache_dir data/encoded_cache --max_clips 128 --augment 0 --device cuda`
 - Train:
   `python -m src.train --batch_size 8 --grad_accum 4 --max_steps 50000 --lr 3e-4 --out_dir checkpoints [--resume path.pt] [--no-compile]`
+- Train two-stage (coarse→fine):
+  `python -m src.train --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --max_steps 50000`
+- Train latent autoencoder:
+  `python -m src.train --mode ae --ae_latent_dim 1024 --ae_downsample 2 --max_steps 50000`
+- Train diffusion (DiT, requires frozen AE checkpoint):
+  `python -m src.train --mode diffusion --ae_checkpoint checkpoints_ae/lm_best.pt --max_steps 20000`
 - Generate from a checkpoint:
   `python -m src.generate --checkpoint checkpoints/lm_best.pt --out out.wav --seconds 10 --temperature 1.0 --top_p 0.9 --top_k 0 [--seed N] [--use_ema] [--device cuda]`
+- Generate from diffusion checkpoint:
+  `python -m src.generate --checkpoint checkpoints_dit/lm_best.pt --ae_checkpoint checkpoints_ae/lm_best.pt --n_steps 30 --out out.wav`
 - Codec round-trip CLI:
   `python -m src.encode --in audio.mp3 --out recon.wav --device cuda`
+- AE reconstruction comparison:
+  `python -m src.reconstruct --checkpoint checkpoints_ae/lm_best.pt --in audio.mp3 --out_dir recon_out`
 - GUI: `python -m src.gui`
 
 CLI defaults differ from `TrainConfig` dataclass defaults: CLI
@@ -64,6 +78,10 @@ CLI defaults differ from `TrainConfig` dataclass defaults: CLI
 - Checkpoint dict keys: `model`, `ema_model` (if EMA), `step`, `val_loss`,
   `config` (a `TrainConfig`). Resumed state dicts may carry the `_orig_mod.`
   prefix from `torch.compile`; resume code strips it.
+- Two-stage mode: checkpoint has `coarse` + `fine` keys instead of `model`.
+- Diffusion mode: checkpoint has `dit` + `ae_config` + `latent_scale` keys.
+- AE mode: KL beta warms up linearly over `ae_kl_warmup_steps` (default 6000).
+- Diffusion mode: auto-calibrates `latent_scale` from frozen AE at startup.
 
 ## Checkpoint / unpickling gotcha
 
@@ -93,13 +111,29 @@ it or checkpoints will fail to unpickle.
   `test_overfit.py`). Preserve that invariant.
 - `tests/test_gui.py` uses a tiny model (`max_seq_len=512`); the GUI bounds
   check raises `ValueError` when `n_tokens` exceeds `model.config.max_seq_len`.
+- `tests/test_dit.py`, `tests/test_scheduler.py`, `tests/test_latent_ae.py`
+  cover the diffusion and AE backends.
 
 ## Layout
 
 `src/` is the whole package (single package, no subpackages except
 `src/gui/`). Entrypoints are runnable as modules (`-m src.encode`,
-`-m src.dataset`, `-m src.train`, `-m src.generate`, `-m src.gui`).
-`bench/` holds throwaway profiling scripts (not tests). `instrumentals/` is
-the audio collection (gitignored, not committed). `data/encoded_cache/` is the
-precomputed DAC-code cache (also gitignored). `checkpoints/` holds `.pt`
-checkpoints and `samples/` eval wavs (gitignored).
+`-m src.dataset`, `-m src.train`, `-m src.generate`, `-m src.gui`,
+`-m src.reconstruct`). `bench/` holds throwaway profiling scripts (not tests).
+`instrumentals/` is the audio collection (gitignored, not committed).
+`data/encoded_cache/` is the precomputed DAC-code cache (also gitignored).
+`checkpoints/` holds `.pt` checkpoints and `samples/` eval wavs (gitignored).
+
+Key source files:
+- `src/encode.py` — DAC codec wrapper (load/encode/decode/save)
+- `src/model.py` — AudioLM, FineAudioLM, CoarseToFineAudioLM
+- `src/latent_ae.py` — LatentAE (continuous latent autoencoder)
+- `src/dit.py` — DiT (Diffusion Transformer for latent space)
+- `src/scheduler.py` — EDM noise schedule, DPM++ 2M sampler
+- `src/dataset.py` — precompute cache + AudioCodeDataset
+- `src/train.py` — training loop (4 modes: single, two_stage, ae, diffusion)
+- `src/generate.py` — AR sampling + diffusion sampling + DAC decode
+- `src/reconstruct.py` — AE reconstruction comparison CLI
+- `src/augment.py` — waveform augmentation (pitch shift, time stretch, EQ)
+- `plot_training.py` — loss/LR plotting from CSV logs
+- `plot_loss.py` — per-codebook loss plotting

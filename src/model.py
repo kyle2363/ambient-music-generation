@@ -1,5 +1,6 @@
 """
 model.py — Phase 2: Transformer language model for audio code prediction.
+Delay-pattern single-token LM (MusicGen-style).
 """
 
 from __future__ import annotations
@@ -21,15 +22,29 @@ from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS
 class ModelConfig:
     vocab_size: int = CODEBOOK_SIZE + 1
     n_codebooks: int = LM_N_CODEBOOKS
-    d_model: int = 768
+    d_model: int = 576
     n_heads: int = 12
     n_kv_heads: int = 4
-    n_layers: int = 8
-    d_ff: int = 3072
+    n_layers: int = 10
+    d_ff: int = 2816
     dropout: float = 0.05
     max_seq_len: int = 8192
     rope_theta: float = 10000.0
     tie_weights: bool = False
+
+    @staticmethod
+    def small() -> "ModelConfig":
+        return ModelConfig(
+            vocab_size=1025,
+            n_codebooks=4,
+            d_model=64,
+            n_heads=4,
+            n_kv_heads=4,
+            n_layers=2,
+            d_ff=256,
+            dropout=0.0,
+            max_seq_len=512,
+        )
 
 
 # ============================================================================
@@ -53,18 +68,23 @@ class RotaryEmbedding(nn.Module):
     def __init__(self, dim: int, theta: float = 10000.0, max_seq_len: int = 2048):
         super().__init__()
         inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
-        pos = torch.arange(max_seq_len).float()
-        freqs = torch.outer(pos, inv_freq)
-        self.register_buffer("cos_cached", freqs.cos())
-        self.register_buffer("sin_cached", freqs.sin())
+        self.register_buffer("inv_freq", inv_freq)
+        self._max_seq_len = max_seq_len
+        self._update_cache(max_seq_len)
+
+    def _update_cache(self, seq_len: int):
+        pos = torch.arange(seq_len, device=self.inv_freq.device).float()
+        freqs = torch.outer(pos, self.inv_freq)
+        self.register_buffer("cos_cached", freqs.cos(), persistent=False)
+        self.register_buffer("sin_cached", freqs.sin(), persistent=False)
 
     def forward(self, seq_len: int, device):
+        if seq_len > self.cos_cached.size(0):
+            self._update_cache(seq_len)
         return self.cos_cached[:seq_len].to(device), self.sin_cached[:seq_len].to(device)
 
     @staticmethod
     def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        cos = cos.unsqueeze(0).unsqueeze(0)
-        sin = sin.unsqueeze(0).unsqueeze(0)
         x1 = x[..., 0::2]
         x2 = x[..., 1::2]
         x_rotated = torch.empty_like(x)
@@ -108,8 +128,6 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        dropout_p = self.attn_drop.p if self.training else 0.0
-
         if past_kv is not None:
             past_k, past_v = past_kv
             cos_new = cos.unsqueeze(0).unsqueeze(0)
@@ -121,7 +139,7 @@ class CausalSelfAttention(nn.Module):
 
             k_repeat = torch.cat([k] * self.n_rep, dim=1)
             v_repeat = torch.cat([v] * self.n_rep, dim=1)
-            out = F.scaled_dot_product_attention(q, k_repeat, v_repeat, is_causal=False, dropout_p=dropout_p)
+            out = F.scaled_dot_product_attention(q, k_repeat, v_repeat, is_causal=False, dropout_p=0.0)
         else:
             cos_exp = cos.unsqueeze(0).unsqueeze(0)
             sin_exp = sin.unsqueeze(0).unsqueeze(0)
@@ -130,7 +148,7 @@ class CausalSelfAttention(nn.Module):
 
             k_repeat = torch.cat([k] * self.n_rep, dim=1)
             v_repeat = torch.cat([v] * self.n_rep, dim=1)
-            out = F.scaled_dot_product_attention(q, k_repeat, v_repeat, is_causal=True, dropout_p=dropout_p)
+            out = F.scaled_dot_product_attention(q, k_repeat, v_repeat, is_causal=True, dropout_p=0.0)
 
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         out = self.resid_drop(self.proj(out))
@@ -182,20 +200,17 @@ class TransformerBlock(nn.Module):
 
 
 # ============================================================================
-#  Audio Language Model — parallel codebook prediction (no flattening)
+#  Audio Language Model — delay-pattern flat token stream
 # ============================================================================
 class AudioLM(nn.Module):
-    """Parallel-head transformer.
+    """Single-token causal transformer with delay-pattern codebook interleaving.
 
-    Input tokens have shape ``[B, T, n_codebooks]`` (one code per codebook per
-    frame). The embeddings of all n_codebooks at a frame are summed (scaled by
-    1/sqrt(n_codebooks)) to form the per-frame transformer input.
+    Input is a flat 1-D token stream built by ``delay_pattern.build_delay_input``.
+    A learned per-slot embedding (``delay_emb``) is added to each position to
+    indicate which codebook slot the token belongs to (position % n_codebooks).
+    The single LM head predicts the next token in the stream.
 
-    Output logits have shape ``[B, T, n_codebooks, vocab_size]``: one
-    distribution per codebook per frame, predicted from the previous frames.
-
-    For backward-compatibility a 2-D input ``[B, T]`` is treated as a single
-    codebook (``n_codebooks = 1`` input slot) and produces a 4-D output.
+    Output is ``[B, T, vocab_size]`` — one distribution per position.
     """
 
     def __init__(self, config: "ModelConfig"):
@@ -205,48 +220,125 @@ class AudioLM(nn.Module):
         self.rope = RotaryEmbedding(config.d_model // config.n_heads,
                                      config.rope_theta, config.max_seq_len)
         self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
+        self.delay_emb = nn.Embedding(config.n_codebooks, config.d_model)
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList([
             TransformerBlock(config, self.rope) for _ in range(config.n_layers)
         ])
         self.ln_f = RMSNorm(config.d_model)
-        # One head per codebook — predicts the next frame's code for that book.
+        self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
+        if config.tie_weights:
+            self.lm_head.weight = self.token_emb.weight
+
+    # -----------------------------------------------------------------------
+    #  Transformer body
+    # -----------------------------------------------------------------------
+    def body_forward(self, tokens: torch.Tensor,
+                     past_kvs: list | None = None
+                     ) -> torch.Tensor | tuple[torch.Tensor, list]:
+        """Run transformer body (embed + blocks + ln_f).
+
+        Args:
+            tokens: [B, T] flat token IDs.
+            past_kvs: optional list of per-block (k, v) tuples for KV-cache.
+
+        Returns:
+            ``h`` [B, T, d_model] when *past_kvs* is None, or
+            ``(h, present_kvs)`` in cached mode.
+        """
+        if past_kvs is not None:
+            past_len = 0
+            if len(past_kvs) > 0 and past_kvs[0] is not None:
+                past_len = past_kvs[0][0].size(2)
+            T_new = tokens.size(1)
+            x = self.token_emb(tokens)       # [B, T_new, d_model]
+            slot_ids = (past_len + torch.arange(T_new, device=tokens.device)) % self.n_codebooks
+            x = x + self.delay_emb(slot_ids)
+            x = self.drop(x)
+            cos_full, sin_full = self.rope(past_len + T_new, x.device)
+            cos = cos_full[past_len:past_len + T_new]
+            sin = sin_full[past_len:past_len + T_new]
+            present_kvs = []
+            for i, block in enumerate(self.blocks):
+                pk = past_kvs[i] if i < len(past_kvs) else None
+                x, pk_out = block(x, cos, sin, past_kv=pk)
+                present_kvs.append(pk_out)
+            return self.ln_f(x), present_kvs
+
+        x = self.token_emb(tokens)       # [B, T, d_model]
+        slot_ids = torch.arange(tokens.size(1), device=tokens.device) % self.n_codebooks
+        x = x + self.delay_emb(slot_ids)
+        x = self.drop(x)
+        cos, sin = self.rope(tokens.size(1), x.device)
+        for block in self.blocks:
+            x, _ = block(x, cos, sin, past_kv=None)
+        return self.ln_f(x)
+
+    # -----------------------------------------------------------------------
+    #  Full forward (body + lm_head)
+    # -----------------------------------------------------------------------
+    def forward(self, tokens: torch.Tensor,
+                past_kvs: list | None = None,
+                ) -> torch.Tensor | tuple[torch.Tensor, list]:
+        if past_kvs is not None:
+            h, present_kvs = self.body_forward(tokens, past_kvs=past_kvs)
+            logits = self.lm_head(h)
+            return logits, present_kvs
+        h = self.body_forward(tokens)
+        logits = self.lm_head(h)
+        return logits
+
+    def num_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+
+# ============================================================================
+#  Legacy parallel-head AudioLM (for backward compat with old checkpoints)
+# ============================================================================
+class _LegacyParallelAudioLM(nn.Module):
+    """(Legacy) Parallel-head AudioLM — old design, kept for backward compat.
+
+    Used internally by CoarseToFineAudioLM and old checkpoint loading.
+    Input: [B, T, n_q] parallel codes, output: [B, T, n_q, vocab].
+    """
+
+    def __init__(self, config: "ModelConfig"):
+        super().__init__()
+        self.config = config
+        self.n_codebooks = config.n_codebooks
+        self.rope = RotaryEmbedding(config.d_model // config.n_heads,
+                                     config.rope_theta, config.max_seq_len)
+        self.token_emb = nn.ModuleList([
+            nn.Embedding(config.vocab_size, config.d_model)
+            for _ in range(self.n_codebooks)
+        ])
+        self.drop = nn.Dropout(config.dropout)
+        self.blocks = nn.ModuleList([
+            TransformerBlock(config, self.rope) for _ in range(config.n_layers)
+        ])
+        self.ln_f = RMSNorm(config.d_model)
         self.lm_heads = nn.ModuleList([
             nn.Linear(config.d_model, config.vocab_size, bias=False)
             for _ in range(self.n_codebooks)
         ])
         if config.tie_weights:
-            for h in self.lm_heads:
-                h.weight = self.token_emb.weight
-        # Per-codebook conditioning embeddings for the AR head cascade.
-        # code_cond_emb[k] maps codebook-k's code to a d_model vector used
-        # to condition codebook k+1.  (n_codebooks - 1 conditioners.)
+            for k, h in enumerate(self.lm_heads):
+                h.weight = self.token_emb[k].weight
         self.code_cond_emb = nn.ModuleList([
             nn.Embedding(config.vocab_size, config.d_model)
             for _ in range(self.n_codebooks - 1)
         ])
 
-    # -----------------------------------------------------------------------
-    #  AR head cascade — per-codebook conditioning on previously sampled codes
-    # -----------------------------------------------------------------------
-    def _ar_heads(self, h: torch.Tensor,
-                  cond_codes: torch.Tensor) -> torch.Tensor:
-        """Codebook-AR head cascade.
+    def _embed(self, tokens: torch.Tensor) -> torch.Tensor:
+        if tokens.dim() == 2:
+            tokens = tokens.unsqueeze(-1)
+        x = sum(self.token_emb[k](tokens[..., k])
+                for k in range(self.n_codebooks))
+        x = x / math.sqrt(self.n_codebooks)
+        return x
 
-        Parameters
-        ----------
-        h : [B, T, d_model]
-            Per-frame hidden states from the transformer body.
-        cond_codes : [B, T, n_q]
-            Codes used to condition codebook-k on codebooks 0..k-1.
-            At train time these are the ground-truth target codes;
-            at generation they are the codes sampled so far for the
-            current frame (unfilled slots use a dummy value).
-
-        Returns
-        -------
-        logits : [B, T, n_q, vocab]
-        """
+    def ar_heads(self, h: torch.Tensor,
+                 cond_codes: torch.Tensor) -> torch.Tensor:
         logits_list = []
         cond_sum = torch.zeros_like(h)
         cnt = 0
@@ -261,28 +353,15 @@ class AudioLM(nn.Module):
             logits_list.append(logits_k)
         return torch.stack(logits_list, dim=2)
 
-    # -----------------------------------------------------------------------
-    #  Transformer body  —  no heads, returns h and optional present_kvs
-    # -----------------------------------------------------------------------
     def body_forward(self, tokens: torch.Tensor,
-                     past_kvs: list | None = None
+                     past_kvs: list | None = None,
                      ) -> torch.Tensor | tuple[torch.Tensor, list]:
-        """Run the transformer body (embed + blocks + ln_f) only.
-
-        Returns either ``h`` (shape ``[B, T, d_model]``) when *past_kvs*
-        is ``None``, or a tuple ``(h, present_kvs)`` in cached mode.
-        """
-        if tokens.dim() == 2:
-            tokens = tokens.unsqueeze(-1)
-        x = self.token_emb(tokens)
-        x = x.sum(dim=-2) / math.sqrt(self.n_codebooks)
-        x = self.drop(x)
-
+        x = self.drop(self._embed(tokens))
         if past_kvs is not None:
             past_len = 0
             if len(past_kvs) > 0 and past_kvs[0] is not None:
                 past_len = past_kvs[0][0].size(2)
-            T_new = tokens.size(1)
+            T_new = x.size(1)
             cos_full, sin_full = self.rope(past_len + T_new, x.device)
             cos = cos_full[past_len:past_len + T_new]
             sin = sin_full[past_len:past_len + T_new]
@@ -292,81 +371,38 @@ class AudioLM(nn.Module):
                 x, pk_out = block(x, cos, sin, past_kv=pk)
                 present_kvs.append(pk_out)
             return self.ln_f(x), present_kvs
-
-        cos, sin = self.rope(tokens.size(1), x.device)
+        cos, sin = self.rope(x.size(1), x.device)
         for block in self.blocks:
             x, _ = block(x, cos, sin, past_kv=None)
         return self.ln_f(x)
 
-    # -----------------------------------------------------------------------
-    #  Full forward  —  body + AR heads
-    # -----------------------------------------------------------------------
-    def forward(
-        self,
-        tokens: torch.Tensor,
-        cond_codes: torch.Tensor | None = None,
-        past_kvs: list | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list]:
-        """Full forward: transformer body + codebook-AR head cascade.
-
-        Parameters
-        ----------
-        tokens : [B, T, n_q]
-            Token codes fed to the transformer body.
-        cond_codes : [B, T, n_q] or None
-            Codes used for per-codebook conditioning in the AR head
-            cascade (teacher-forced targets at training).  When *None*
-            defaults to *tokens*.
-        past_kvs : list or None
-            KV-cache entries for incremental generation.
-
-        Returns
-        -------
-        logits : [B, T, n_q, vocab]
-            (when *past_kvs* is ``None``)
-        (logits, present_kvs) : tuple
-            (when *past_kvs* is not ``None``)
-        """
+    def forward(self, tokens: torch.Tensor,
+                cond_codes: torch.Tensor | None = None,
+                past_kvs: list | None = None,
+                ) -> torch.Tensor | tuple[torch.Tensor, list]:
         if cond_codes is None:
             cond_codes = tokens
-
         if past_kvs is not None:
             h, present_kvs = self.body_forward(tokens, past_kvs=past_kvs)
-            logits = self._ar_heads(h, cond_codes)
+            logits = self.ar_heads(h, cond_codes)
             return logits, present_kvs
-
         h = self.body_forward(tokens)
-        logits = self._ar_heads(h, cond_codes)
+        logits = self.ar_heads(h, cond_codes)
         return logits
-
-    def ar_heads(self, h: torch.Tensor,
-                 cond_codes: torch.Tensor) -> torch.Tensor:
-        """Public entry point for the AR head cascade.
-
-        Useful during generation: the transformer body is called once per
-        new frame, then ``ar_heads`` is called up to ``n_q`` times with
-        progressively filled *cond_codes* (one per codebook sampled).
-        """
-        return self._ar_heads(h, cond_codes)
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
 
 # ============================================================================
-#  FineAudioLM — conditioned on coarse hidden prefix, predicts cb2, cb3
+#  Legacy classes (kept for backward compatibility with old checkpoints)
 # ============================================================================
+# FineAudioLM and CoarseToFineAudioLM are no longer the primary training
+# path but are kept so existing checkpoints can still be loaded for
+# inference or the GUI.
+
 class FineAudioLM(nn.Module):
-    """Transformer that predicts cb2,cb3, conditioned on coarse hidden states.
-
-    Uses prefix-prompt conditioning: coarse body's hidden state is projected
-    to this model's d_model and prepended along the time axis as a prefix.
-    Self-attention over [prefix; fine_tokens] with causal masking.
-
-    Input tokens shape ``[B, T, n_codebooks=2]`` (cb2, cb3 codes).
-    Output logits shape ``[B, T, n_codebooks=2, vocab_size]``.
-    """
-
+    """(Legacy) FineAudioLM — kept for backward compat with two-stage checkpoints."""
     def __init__(self, config: "ModelConfig", coarse_d_model: int):
         super().__init__()
         self.config = config
@@ -374,7 +410,10 @@ class FineAudioLM(nn.Module):
         self.coarse_d_model = coarse_d_model
         self.rope = RotaryEmbedding(config.d_model // config.n_heads,
                                      config.rope_theta, config.max_seq_len)
-        self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
+        self.token_emb = nn.ModuleList([
+            nn.Embedding(config.vocab_size, config.d_model)
+            for _ in range(self.n_codebooks)
+        ])
         self.coarse_proj = nn.Linear(coarse_d_model, config.d_model, bias=False)
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList([
@@ -386,8 +425,8 @@ class FineAudioLM(nn.Module):
             for _ in range(self.n_codebooks)
         ])
         if config.tie_weights:
-            for h in self.lm_heads:
-                h.weight = self.token_emb.weight
+            for k, h in enumerate(self.lm_heads):
+                h.weight = self.token_emb[k].weight
         self.code_cond_emb = nn.ModuleList([
             nn.Embedding(config.vocab_size, config.d_model)
             for _ in range(self.n_codebooks - 1)
@@ -396,8 +435,8 @@ class FineAudioLM(nn.Module):
     def _embed_fine(self, tokens: torch.Tensor) -> torch.Tensor:
         if tokens.dim() == 2:
             tokens = tokens.unsqueeze(-1)
-        x = self.token_emb(tokens)
-        x = x.sum(dim=-2) / math.sqrt(self.n_codebooks)
+        x = sum(self.token_emb[k](tokens[..., k]) for k in range(self.n_codebooks))
+        x = x / math.sqrt(self.n_codebooks)
         return x
 
     def _ar_heads(self, h: torch.Tensor,
@@ -416,24 +455,8 @@ class FineAudioLM(nn.Module):
             logits_list.append(logits_k)
         return torch.stack(logits_list, dim=2)
 
-    # -----------------------------------------------------------------------
-    #  Body forward (with prefix-prompt conditioning)
-    # -----------------------------------------------------------------------
-    def body_forward(
-        self,
-        tokens: torch.Tensor,
-        coarse_hidden: torch.Tensor | None = None,
-        past_kvs: list | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list]:
-        """Run fine transformer body.
-
-        When *past_kvs* is ``None``, expects *coarse_hidden* to build the
-        prefix.  Returns ``h`` (shape ``[B, T_prefix + T, d_model]``).
-        When *past_kvs* is not ``None``, *coarse_hidden* is ignored (prefix
-        already cached) and returns ``(h, present_kvs)`` for the new tokens.
-        """
-        x = self._embed_fine(tokens)  # [B, T, d]
-
+    def body_forward(self, tokens, coarse_hidden=None, past_kvs=None):
+        x = self._embed_fine(tokens)
         if past_kvs is not None:
             past_len = 0
             if len(past_kvs) > 0 and past_kvs[0] is not None:
@@ -448,9 +471,8 @@ class FineAudioLM(nn.Module):
                 x, pk_out = block(x, cos, sin, past_kv=pk)
                 present_kvs.append(pk_out)
             return self.ln_f(x), present_kvs
-
-        prefix = self.coarse_proj(coarse_hidden)  # [B, T_prefix, d]
-        x = torch.cat([prefix, x], dim=1)          # [B, T_prefix + T, d]
+        prefix = self.coarse_proj(coarse_hidden)
+        x = torch.cat([prefix, x], dim=1)
         x = self.drop(x)
         total_len = x.size(1)
         cos, sin = self.rope(total_len, x.device)
@@ -458,13 +480,8 @@ class FineAudioLM(nn.Module):
             x, _ = block(x, cos, sin, past_kv=None)
         return self.ln_f(x)
 
-    def prime_prefix(self, coarse_hidden: torch.Tensor) -> list:
-        """Pre-compute and return KV-cache for the coarse prefix.
-
-        Returns a list of ``(k, v)`` tuples (one per layer), ready to pass
-        as *past_kvs* to subsequent ``body_forward`` calls.
-        """
-        prefix = self.coarse_proj(coarse_hidden)  # [B, T_prefix, d]
+    def prime_prefix(self, coarse_hidden):
+        prefix = self.coarse_proj(coarse_hidden)
         total = prefix.size(1)
         cos, sin = self.rope(total, prefix.device)
         kvs = []
@@ -474,16 +491,7 @@ class FineAudioLM(nn.Module):
             kvs.append(kv)
         return kvs
 
-    # -----------------------------------------------------------------------
-    #  Full forward
-    # -----------------------------------------------------------------------
-    def forward(
-        self,
-        tokens: torch.Tensor,
-        coarse_hidden: torch.Tensor | None = None,
-        cond_codes: torch.Tensor | None = None,
-        past_kvs: list | None = None,
-    ) -> torch.Tensor | tuple[torch.Tensor, list]:
+    def forward(self, tokens, coarse_hidden=None, cond_codes=None, past_kvs=None):
         if cond_codes is None:
             cond_codes = tokens
         if past_kvs is not None:
@@ -491,35 +499,20 @@ class FineAudioLM(nn.Module):
             logits = self._ar_heads(h, cond_codes)
             return logits, present_kvs
         h = self.body_forward(tokens, coarse_hidden=coarse_hidden)
-        # h includes prefix — extract fine positions (last T tokens)
         h_fine = h[:, -tokens.size(1):]
         logits = self._ar_heads(h_fine, cond_codes)
         return logits
 
-    def ar_heads(self, h: torch.Tensor,
-                 cond_codes: torch.Tensor) -> torch.Tensor:
+    def ar_heads(self, h, cond_codes):
         return self._ar_heads(h, cond_codes)
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
 
-# ============================================================================
-#  CoarseToFineAudioLM — two-stage wrapper for training and API compat
-# ============================================================================
 class CoarseToFineAudioLM(nn.Module):
-    """Two-stage coarse-to-fine model.
-
-    Stage 1 (``.coarse``): ``AudioLM(n_codebooks=k)`` — predicts cb0..cb(k-1).
-    Stage 2 (``.fine``): ``FineAudioLM(n_codebooks=m)`` — predicts remaining codebooks,
-    conditioned on coarse hidden via prefix-prompt.
-
-    The wrapper ``forward`` returns ``[B, T, n_codebooks, vocab]`` for training.
-    Generation code accesses ``.coarse`` and ``.fine`` directly.
-    """
-
-    def __init__(self, coarse_config: ModelConfig | None = None,
-                 fine_config: ModelConfig | None = None):
+    """(Legacy) Two-stage wrapper — kept for backward compat."""
+    def __init__(self, coarse_config=None, fine_config=None):
         super().__init__()
         if coarse_config is None:
             coarse_config = ModelConfig(n_codebooks=2)
@@ -537,7 +530,7 @@ class CoarseToFineAudioLM(nn.Module):
                 rope_theta=coarse_config.rope_theta,
                 tie_weights=coarse_config.tie_weights,
             )
-        self.coarse = AudioLM(config=coarse_config)
+        self.coarse = _LegacyParallelAudioLM(config=coarse_config)
         self.fine = FineAudioLM(config=fine_config,
                                 coarse_d_model=coarse_config.d_model)
         compat = ModelConfig(
@@ -555,17 +548,7 @@ class CoarseToFineAudioLM(nn.Module):
         )
         self.config = compat
 
-    def forward(
-        self,
-        tokens: torch.Tensor,
-        cond_codes: torch.Tensor | None = None,
-        past_kvs: list | None = None,
-    ) -> torch.Tensor:
-        """Training forward: joint coarse + fine prediction.
-
-        tokens:  [B, T, 4]
-        Returns: [B, T, 4, vocab]
-        """
+    def forward(self, tokens, cond_codes=None, past_kvs=None):
         if past_kvs is not None:
             raise NotImplementedError(
                 "KV-cache not supported on wrapper. Use .coarse and .fine directly."
@@ -575,14 +558,11 @@ class CoarseToFineAudioLM(nn.Module):
         B, T, n_q = tokens.shape
         coarse_tokens = tokens[:, :, :2]
         fine_tokens = tokens[:, :, 2:]
-
         h1 = self.coarse.body_forward(coarse_tokens)
         coarse_logits = self.coarse.ar_heads(h1, cond_codes[:, :, :2])
-
         h2_full = self.fine.body_forward(fine_tokens, coarse_hidden=h1)
         h2 = h2_full[:, -T:]
         fine_logits = self.fine.ar_heads(h2, cond_codes[:, :, 2:])
-
         return torch.cat([coarse_logits, fine_logits], dim=2)
 
     def num_params(self) -> int:
@@ -598,18 +578,17 @@ def lm_loss(
     ignore_index: int = -100,
     label_smoothing: float = 0.1,
 ) -> torch.Tensor:
-    """Cross-entropy over parallel-head logits (unweighted).
+    """Cross-entropy loss for single-head delay-pattern model.
 
-    logits:  [B, T, n_q, vocab]
-    targets: [B, T, n_q]      (int64; pad positions = ignore_index)
+    logits:  [B, T, vocab]
+    targets: [B, T]  (pad positions = ignore_index)
     """
-    loss = F.cross_entropy(
+    return F.cross_entropy(
         logits.reshape(-1, logits.size(-1)),
         targets.reshape(-1),
         ignore_index=ignore_index,
         label_smoothing=label_smoothing,
     )
-    return loss
 
 
 def weighted_lm_loss(
@@ -619,12 +598,10 @@ def weighted_lm_loss(
     ignore_index: int = -100,
     label_smoothing: float = 0.05,
 ) -> torch.Tensor:
-    """Per-codebook weighted cross-entropy loss.
-
-    ``logits``: [B, T, n_q, vocab]
-    ``targets``: [B, T, n_q]
-    ``weights``: list of length n_q
-    """
+    """(Legacy) Per-codebook weighted loss — kept for backward compat."""
+    if logits.dim() == 3:
+        return lm_loss(logits, targets, ignore_index=ignore_index,
+                       label_smoothing=label_smoothing)
     n_q = logits.size(2)
     losses = []
     for k in range(n_q):

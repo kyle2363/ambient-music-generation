@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import gradio as gr
 
-from .inference import get_available_checkpoints, load_checkpoint, run_generate
+from .inference import (
+    get_available_checkpoints,
+    get_available_ae_checkpoints,
+    detect_checkpoint_type,
+    load_checkpoint,
+    run_generate,
+    run_diffusion_generate,
+)
 from .audio_io import save_wav
 from ..encode import SAMPLE_RATE
+
+_DEFAULT_CKPT_DIR = str(Path(__file__).resolve().parent.parent.parent / "checkpoints")
 
 
 def _resolve_device(choice: str) -> str:
@@ -20,13 +31,20 @@ def build_ui() -> gr.Blocks:
     with gr.Blocks(title="Audio LM Generator") as demo:
         gr.Markdown("# Audio LM Generator")
         gr.Markdown(
-            "Load a trained AudioLM checkpoint and generate audio."
-            " Tune sampling parameters, then click **Generate**."
+            "Load a trained checkpoint and generate audio. Supports both "
+            "autoregressive (AudioLM) and diffusion (DiT) models."
+            " Tune parameters, then click **Generate**."
             " Audio stays in memory — click **Save .wav** to write to disk."
         )
 
         with gr.Row():
             with gr.Column(scale=1):
+                # --- Checkpoint directory + dropdown ---
+                ckpt_dir_input = gr.Textbox(
+                    label="Checkpoint directory",
+                    value=_DEFAULT_CKPT_DIR,
+                    info="Folder containing .pt checkpoints.",
+                )
                 checkpoint_dd = gr.Dropdown(
                     label="Checkpoint (.pt)",
                     choices=initial_checkpoints if initial_checkpoints else ["(no checkpoints found)"],
@@ -37,31 +55,12 @@ def build_ui() -> gr.Blocks:
                 )
                 refresh_btn = gr.Button("Refresh list", size="sm")
 
-                gr.Markdown("### Sampling settings")
+                # --- Shared controls ---
+                gr.Markdown("### Generation settings")
                 seconds_slider = gr.Slider(
                     1, 30, value=10, step=0.5,
                     label="Seconds",
-                    info="Max depends on model's max_seq_len (~109s for default config)."
-                )
-                temp_slider = gr.Slider(
-                    0.0, 2.0, value=1.0, step=0.05,
-                    label="Temperature",
-                    info="Lower = more deterministic, higher = more random."
-                )
-                topp_slider = gr.Slider(
-                    0.0, 1.0, value=0.9, step=0.01,
-                    label="Top-p",
-                    info="Nucleus sampling threshold (0.9 is a good default)."
-                )
-                topk_slider = gr.Slider(
-                    0, 1024, value=0, step=1,
-                    label="Top-k",
-                    info="0 = disabled. Keep only the top-k most likely tokens."
-                )
-                rep_penalty_slider = gr.Slider(
-                    1.0, 2.0, value=1.0, step=0.05,
-                    label="Repetition penalty",
-                    info=">1.0 discourages repeated tokens (1.0 = disabled)."
+                    info="Duration of generated audio."
                 )
                 seed_input = gr.Number(
                     value=None, label="Seed (blank = random)", precision=0,
@@ -72,6 +71,65 @@ def build_ui() -> gr.Blocks:
                     value="auto",
                     label="Device",
                 )
+
+                # --- AR-specific controls ---
+                ar_params = gr.Group(visible=True)
+                with ar_params:
+                    gr.Markdown("### AR sampling settings")
+                    temp_slider = gr.Slider(
+                        0.0, 2.0, value=1.0, step=0.05,
+                        label="Temperature",
+                        info="Lower = more deterministic, higher = more random."
+                    )
+                    topp_slider = gr.Slider(
+                        0.0, 1.0, value=0.9, step=0.01,
+                        label="Top-p",
+                        info="Nucleus sampling threshold (0.9 is a good default)."
+                    )
+                    topk_slider = gr.Slider(
+                        0, 1024, value=0, step=1,
+                        label="Top-k",
+                        info="0 = disabled. Keep only the top-k most likely tokens."
+                    )
+                    rep_penalty_slider = gr.Slider(
+                        1.0, 2.0, value=1.0, step=0.05,
+                        label="Repetition penalty",
+                        info=">1.0 discourages repeated tokens (1.0 = disabled)."
+                    )
+                    codebook_slider = gr.Slider(
+                        1, 6, value=6, step=1,
+                        label="Codebooks to decode",
+                        info="First N codebooks to keep (lower = less high-freq noise). All 6 are always sampled; only the selected prefix is decoded."
+                    )
+
+                # --- Diffusion-specific controls ---
+                diff_params = gr.Group(visible=False)
+                with diff_params:
+                    gr.Markdown("### Diffusion settings")
+                    ae_dir_input = gr.Textbox(
+                        label="AE checkpoint directory",
+                        value=_DEFAULT_CKPT_DIR,
+                        info="Folder containing ae*.pt files. Defaults to the checkpoint directory.",
+                    )
+                    ae_checkpoint_dd = gr.Dropdown(
+                        label="AE checkpoint (.pt)",
+                        choices=[],
+                        value=None,
+                        allow_custom_value=True,
+                        filterable=True,
+                        interactive=True,
+                    )
+                    ae_refresh_btn = gr.Button("Refresh AE list", size="sm")
+                    n_steps_slider = gr.Slider(
+                        5, 100, value=30, step=1,
+                        label="Diffusion steps",
+                        info="Number of denoising steps (more = higher quality, slower)."
+                    )
+                    latent_scale_slider = gr.Slider(
+                        0.1, 10.0, value=1.0, step=0.1,
+                        label="Latent scale",
+                        info="Scales the latent space (1.0 = default from training)."
+                    )
 
                 generate_btn = gr.Button("Generate", variant="primary")
 
@@ -93,24 +151,60 @@ def build_ui() -> gr.Blocks:
 
                 status = gr.Textbox(label="Status", value="Ready.")
 
-        def refresh_checkpoints():
-            ckpts = get_available_checkpoints()
+        # --- Callbacks ---
+
+        def refresh_checkpoints(directory):
+            ckpts = get_available_checkpoints(directory or None)
             if ckpts:
                 return gr.update(choices=ckpts, value=ckpts[0])
             return gr.update(choices=["(no checkpoints found)"], value=None)
 
         refresh_btn.click(
             fn=refresh_checkpoints,
+            inputs=[ckpt_dir_input],
             outputs=checkpoint_dd,
+        )
+
+        def refresh_ae_checkpoints(directory):
+            ckpts = get_available_ae_checkpoints(directory or None)
+            if ckpts:
+                return gr.update(choices=ckpts, value=ckpts[0])
+            return gr.update(choices=["(none found)"], value=None)
+
+        ae_refresh_btn.click(
+            fn=refresh_ae_checkpoints,
+            inputs=[ae_dir_input],
+            outputs=ae_checkpoint_dd,
+        )
+
+        def on_checkpoint_change(path, ckpt_dir):
+            """Show/hide AR vs diffusion controls based on checkpoint type."""
+            if not path or path == "(no checkpoints found)":
+                return gr.update(visible=True), gr.update(visible=False), ckpt_dir
+            ckpt_type = detect_checkpoint_type(path)
+            if ckpt_type == "dit":
+                # Pre-fill AE directory with the checkpoint's parent if empty
+                ae_dir = ckpt_dir or str(Path(path).parent)
+                return gr.update(visible=False), gr.update(visible=True), ae_dir
+            return gr.update(visible=True), gr.update(visible=False), ckpt_dir
+
+        checkpoint_dd.change(
+            fn=on_checkpoint_change,
+            inputs=[checkpoint_dd, ckpt_dir_input],
+            outputs=[ar_params, diff_params, ae_dir_input],
         )
 
         def on_generate(
             checkpoint_path,
+            ae_checkpoint_path,
             seconds,
             temperature,
             top_k,
             top_p,
             rep_penalty,
+            n_decode_codebooks,
+            n_steps,
+            latent_scale,
             seed,
             device,
             progress=gr.Progress(),
@@ -121,22 +215,42 @@ def build_ui() -> gr.Blocks:
             device = _resolve_device(device)
             progress(0, desc="Loading model...")
             try:
-                model = load_checkpoint(checkpoint_path, device)
+                model, ae = load_checkpoint(
+                    checkpoint_path, device,
+                    ae_path=ae_checkpoint_path if ae_checkpoint_path and ae_checkpoint_path != "(none found)" else None,
+                )
             except Exception as e:
                 return None, f"Failed to load checkpoint: {e}"
 
             progress(0.3, desc=f"Generating {seconds}s audio...")
             try:
-                wav_np = run_generate(
-                    model,
-                    seconds=seconds,
-                    temperature=temperature,
-                    top_k=top_k,
-                    top_p=top_p,
-                    seed=seed,
-                    device=device,
-                    rep_penalty=rep_penalty,
-                )
+                from ..dit import DiT
+                if isinstance(model, DiT):
+                    if ae is None:
+                        return None, (
+                            "AE checkpoint not found. Place ae_best.pt in the "
+                            "checkpoints directory, or select one manually."
+                        )
+                    wav_np = run_diffusion_generate(
+                        model, ae,
+                        latent_scale=latent_scale,
+                        seconds=seconds,
+                        n_steps=n_steps,
+                        seed=seed,
+                        device=device,
+                    )
+                else:
+                    wav_np = run_generate(
+                        model,
+                        seconds=seconds,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                        seed=seed,
+                        device=device,
+                        rep_penalty=rep_penalty,
+                        n_decode_codebooks=n_decode_codebooks,
+                    )
             except Exception as e:
                 return None, f"Generation failed: {e}"
 
@@ -152,11 +266,15 @@ def build_ui() -> gr.Blocks:
             fn=on_generate,
             inputs=[
                 checkpoint_dd,
+                ae_checkpoint_dd,
                 seconds_slider,
                 temp_slider,
                 topk_slider,
                 topp_slider,
                 rep_penalty_slider,
+                codebook_slider,
+                n_steps_slider,
+                latent_scale_slider,
                 seed_input,
                 device_radio,
             ],

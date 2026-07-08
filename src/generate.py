@@ -1,26 +1,9 @@
 """
 generate.py — Phase 2: Sampling from the trained audio LM.
 
-============================================================================
-  HOW TO USE THIS FILE
-============================================================================
-This is a SKELETON. Every function body is a `raise NotImplementedError`
-followed by a detailed IMPLEMENTATION GUIDE in a triple-quoted block.
-Read the guide, delete the `raise` line, and write your own code where the
-guide says "YOUR CODE HERE".
-
-Goal: generate new audio by autoregressively sampling from the trained
-AudioLM, then converting the predicted codes back into a waveform via
-EnCodec decoding.
-
-Pipeline:
-    BOS token -> LM sample next token -> append -> repeat
-              -> unflatten -> revert_delay_pattern -> EnCodec decode -> .wav
-
-Run generation:
-    .\\.venv\\Scripts\\python.exe -m src.generate --checkpoint checkpoints/lm_step50000.pt --out out.wav --seconds 10
-
-============================================================================
+Delay-pattern sampling: generates a flat token stream from the causal
+Transformer, then converts back to parallel codes via flat_to_codes
+for DAC decoding.
 """
 
 from __future__ import annotations
@@ -33,6 +16,7 @@ import torch.nn.functional as F
 from .model import AudioLM, ModelConfig, CoarseToFineAudioLM
 from .dit import DiT, DiTConfig
 from .latent_ae import LatentAE, LatentAEConfig
+from .delay_pattern import flat_to_codes
 from .scheduler import karras_sigmas, dpmpp_2m_karras
 from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS, FRAME_RATE, decode_audio, save_audio
 
@@ -41,61 +25,20 @@ from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS, FRAME_RATE, decode_audio, sav
 #  Sampling helpers
 # ============================================================================
 def apply_temperature(logits: torch.Tensor, temperature: float) -> torch.Tensor:
-    """Scale logits by temperature. temperature < 1 = sharper, > 1 = flatter.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. if temperature == 0: return logits (greedy; caller handles argmax)
-    2. return logits / temperature
-    """
     if temperature == 0: return logits
     return logits / temperature
 
 
 def apply_top_k(logits: torch.Tensor, top_k: int) -> torch.Tensor:
-    """Keep only the top_k highest-probability tokens; set the rest to -inf.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. if top_k <= 0: return logits  (disabled)
-    2. k = min(top_k, logits.size(-1))
-    3. top_values, _ = torch.topk(logits, k)
-    4. threshold = top_values[..., -1:]              # [B, 1]
-    5. logits = torch.where(logits < threshold, torch.full_like(logits, float('-inf')), logits)
-    6. return logits
-    """
     if top_k <= 0: return logits
     k = min(top_k, logits.size(-1))
     top_values, _ = torch.topk(logits, k)
-    threshold = top_values[..., -1:] 
+    threshold = top_values[..., -1:]
     logits = torch.where(logits < threshold, torch.full_like(logits, float('-inf')), logits)
     return logits
 
 
 def apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
-    """Nucleus sampling: keep tokens whose cumulative prob <= top_p.
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. if top_p >= 1.0: return logits  (disabled)
-    2. probs = F.softmax(logits, dim=-1)
-    3. sorted_probs, sorted_indices = torch.sort(probs, descending=True)
-    4. cumulative = torch.cumsum(sorted_probs, dim=-1)
-    5. mask = cumulative <= top_p
-       mask[..., 0] = True   # always keep at least one token
-    6. Remove tokens NOT in the nucleus:
-       sorted_logits_to_remove = ~mask
-       indices_to_remove = sorted_logits_to_remove.scatter(
-           -1, sorted_indices, sorted_logits_to_remove)
-       logits = logits.masked_fill(indices_to_remove, float('-inf'))
-    7. return logits
-
-    top_p=0.9 is a good default for audio — keeps the high-prob tokens
-    while allowing occasional variety.
-    """
     if top_p >= 1.0: return logits
     probs = F.softmax(logits, dim=-1)
     sorted_probs, sorted_indices = torch.sort(probs, descending=True)
@@ -112,12 +55,6 @@ def apply_top_p(logits: torch.Tensor, top_p: float) -> torch.Tensor:
 def apply_repetition_penalty(logits: torch.Tensor,
                               generated_tokens: torch.Tensor | None,
                               penalty: float) -> torch.Tensor:
-    """Divide logits of already-generated tokens by *penalty* to discourage repetition.
-
-    *penalty* > 1.0 = penalize (discourage repeats).  1.0 = no effect.
-    *generated_tokens* is a 1D long tensor of token ids seen so far in this
-    codebook.
-    """
     if penalty == 1.0 or generated_tokens is None or generated_tokens.numel() == 0:
         return logits
     mask = torch.zeros_like(logits, dtype=torch.bool)
@@ -125,15 +62,12 @@ def apply_repetition_penalty(logits: torch.Tensor,
     return torch.where(mask, logits / penalty, logits)
 
 
-
-# ============================================================================
-#  Sample helpers
-# ============================================================================
 def _sample_logits(logits: torch.Tensor, temperature: float,
                    top_k: int, top_p: int,
                    generated_tokens: torch.Tensor | None = None,
                    rep_penalty: float = 1.0) -> torch.Tensor:
-    """Sample from a single codebook distribution ``[B, vocab]`` -> ``[B, 1]``."""
+    """Sample from a distribution ``[B, vocab]`` -> ``[B, 1]``."""
+    logits[..., CODEBOOK_SIZE] = float('-inf')
     logits = apply_repetition_penalty(logits, generated_tokens, rep_penalty)
     logits = apply_temperature(logits, temperature)
     logits = apply_top_k(logits, top_k)
@@ -145,12 +79,75 @@ def _sample_logits(logits: torch.Tensor, temperature: float,
 
 
 # ============================================================================
-#  Sample helper — sample all codes of one frame from a model's AR heads
+#  Delay-pattern sampling (new AudioLM)
 # ============================================================================
+@torch.no_grad()
+def _sample_delay(
+    model: AudioLM,
+    n_frames: int,
+    n_q: int,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    device: str,
+    use_cache: bool,
+    rep_penalty: float = 1.0,
+) -> torch.Tensor:
+    """Sample a flat token stream and convert back to parallel codes.
+
+    Returns: [n_q, n_frames] — parallel codes ready for DAC decode.
+    """
+    T_delayed = n_frames + n_q - 1
+    total_tokens = T_delayed * n_q
+
+    # Initial BOS context: n_q pad tokens (one per codebook slot)
+    bos = torch.full((1, n_q), CODEBOOK_SIZE, dtype=torch.long, device=device)
+
+    if use_cache:
+        h, past_kvs = model.body_forward(bos, past_kvs=[])
+        generated: list[torch.Tensor] = []
+
+        for pos in range(n_q, total_tokens):
+            logits = model.lm_head(h[:, -1:])  # [1, 1, vocab]
+            token = _sample_logits(logits[:, 0], temperature, top_k, top_p, rep_penalty=rep_penalty)
+            generated.append(token)
+
+            if pos < total_tokens - 1:
+                h, past_kvs = model.body_forward(token, past_kvs=past_kvs)
+
+        flat = torch.cat([bos, torch.cat(generated, dim=1)], dim=1)
+    else:
+        ctx = bos
+        for pos in range(n_q, total_tokens):
+            h = model.body_forward(ctx)
+            logits = model.lm_head(h[:, -1:])
+            token = _sample_logits(logits[:, 0], temperature, top_k, top_p, rep_penalty=rep_penalty)
+            ctx = torch.cat([ctx, token], dim=1)
+        flat = ctx
+
+    # Convert back to parallel codes
+    codes = flat_to_codes(flat, n_q, n_frames)  # [B=1, n_q, n_frames]
+    # The first column of the delayed matrix is hard-coded BOS tokens;
+    # cb0's first frame inherits CODEBOOK_SIZE (the pad value).
+    # Clamp to valid DAC indices [0, CODEBOOK_SIZE-1].
+    codes = codes.clamp(0, CODEBOOK_SIZE - 1)
+    return codes[0]  # [n_q, n_frames]
+
+
+# ============================================================================
+#  Legacy sampling (old parallel-head AudioLM and CoarseToFineAudioLM)
+#  Kept for backward compat with old checkpoints.
+# ============================================================================
+def _sample_logits_legacy(logits, temperature, top_k, top_p,
+                          generated_tokens=None, rep_penalty=1.0):
+    return _sample_logits(logits, temperature, top_k, top_p,
+                          generated_tokens, rep_penalty)
+
+
 @torch.no_grad()
 def _sample_one_frame(
     h: torch.Tensor,
-    model: AudioLM,
+    model,
     n_q: int,
     temperature: float,
     top_k: int,
@@ -160,29 +157,19 @@ def _sample_one_frame(
     past_codes: torch.Tensor | None = None,
     rep_penalty: float = 1.0,
 ) -> torch.Tensor:
-    """Sample all ``n_q`` codes of one frame.
-
-    ``h``: ``[1, 1, d_model]``  — hidden state for this frame.
-    ``model``: any object with ``.ar_heads(h, cond) -> [B, T, n_q, vocab]``.
-    ``past_codes``: ``[1, T_gen, n_q]`` codes generated in previous frames.
-    Returns ``[1, n_q]`` sampled codes.
-    """
     if cond is None:
-        cond = torch.full((1, 1, n_q), 0, dtype=torch.long, device=device)
+        cond = torch.full((1, 1, n_q), CODEBOOK_SIZE, dtype=torch.long, device=device)
     for k in range(n_q):
         logits = model.ar_heads(h, cond)
         gen_k = past_codes[..., k] if past_codes is not None else None
-        sampled = _sample_logits(logits[:, 0, k], temperature, top_k, top_p, gen_k, rep_penalty)
+        sampled = _sample_logits_legacy(logits[:, 0, k], temperature, top_k, top_p, gen_k, rep_penalty)
         cond[:, 0, k] = sampled.squeeze(-1)
     return cond[:, 0, :]
 
 
-# ============================================================================
-#  Single-model sampling (AudioLM / Phase A)
-# ============================================================================
 @torch.no_grad()
-def _sample_single(
-    model: AudioLM,
+def _sample_single_legacy(
+    model,
     n_frames: int,
     n_q: int,
     temperature: float,
@@ -224,9 +211,6 @@ def _sample_single(
     return out[0].t().contiguous()
 
 
-# ============================================================================
-#  Two-stage sampling (CoarseToFineAudioLM / Phase B)
-# ============================================================================
 @torch.no_grad()
 def _sample_two_stage(
     model: CoarseToFineAudioLM,
@@ -246,7 +230,6 @@ def _sample_two_stage(
     n_coarse = coarse.n_codebooks
     n_fine = fine.n_codebooks
 
-    # ---- Stage 1: coarse (first n_coarse codebooks) ----
     bos_c = torch.full((1, 1, n_coarse), CODEBOOK_SIZE, dtype=torch.long, device=device)
     coarse_codes: list[torch.Tensor] = []
     coarse_hiddens: list[torch.Tensor] = []
@@ -278,10 +261,9 @@ def _sample_two_stage(
             coarse_hiddens.append(h_last)
             full_c.append(frame.unsqueeze(1))
 
-    coarse_out = torch.stack(coarse_codes, dim=1)          # [1, n_frames, n_coarse]
-    coarse_hidden_all = torch.cat(coarse_hiddens, dim=1)   # [1, n_frames, d]
+    coarse_out = torch.stack(coarse_codes, dim=1)
+    coarse_hidden_all = torch.cat(coarse_hiddens, dim=1)
 
-    # ---- Stage 2: fine (remaining n_fine codebooks) ----
     bos_f = torch.full((1, 1, n_fine), CODEBOOK_SIZE, dtype=torch.long, device=device)
     fine_codes: list[torch.Tensor] = []
 
@@ -310,14 +292,13 @@ def _sample_two_stage(
             fine_codes.append(frame)
             full_f.append(frame.unsqueeze(1))
 
-    fine_out = torch.stack(fine_codes, dim=1)              # [1, n_frames, n_fine]
-
-    out = torch.cat([coarse_out, fine_out], dim=2)         # [1, n_frames, n_coarse+n_fine]
-    return out[0].t().contiguous()                         # [n_coarse+n_fine, n_frames]
+    fine_out = torch.stack(fine_codes, dim=1)
+    out = torch.cat([coarse_out, fine_out], dim=2)
+    return out[0].t().contiguous()
 
 
 # ============================================================================
-#  Sample a sequence (dispatches to single or two-stage)
+#  Unified sample dispatch
 # ============================================================================
 @torch.no_grad()
 def sample(
@@ -333,23 +314,26 @@ def sample(
 ) -> torch.Tensor:
     """Generate ``n_frames`` frames.
 
-    Supports both ``AudioLM`` (single model) and ``CoarseToFineAudioLM``
-    (two-stage).  Returns a ``[n_q, n_frames]`` long tensor.
+    Uses delay-pattern sampling for the new AudioLM; falls back to legacy
+    two-stage or parallel-head sampling for old checkpoints.
+    Returns ``[n_q, n_frames]`` long tensor.
     """
     if isinstance(model, CoarseToFineAudioLM):
-        assert n_q == model.config.n_codebooks, (
-            f"CoarseToFineAudioLM expects n_q={model.config.n_codebooks}, got {n_q}"
-        )
+        assert n_q == model.config.n_codebooks
         return _sample_two_stage(
             model, n_frames, temperature, top_k, top_p, device, use_cache, rep_penalty,
         )
-    return _sample_single(
+    if isinstance(model, AudioLM) and hasattr(model, 'delay_emb'):
+        return _sample_delay(
+            model, n_frames, n_q, temperature, top_k, top_p, device, use_cache, rep_penalty,
+        )
+    return _sample_single_legacy(
         model, n_frames, n_q, temperature, top_k, top_p, device, use_cache, rep_penalty,
     )
 
 
 # ============================================================================
-#  Generate audio (codes → waveform)
+#  Generate audio (codes -> waveform)
 # ============================================================================
 def generate_audio(
     model: AudioLM | CoarseToFineAudioLM,
@@ -369,15 +353,15 @@ def generate_audio(
         top_k=top_k, top_p=top_p, device=device, use_cache=use_cache,
         rep_penalty=rep_penalty,
     )  # [n_q, n_frames]
-    codes = codes.unsqueeze(0).clamp(0, CODEBOOK_SIZE - 1)   # [1, n_q, n_frames]
+    codes = codes.unsqueeze(0)    # [1, n_q, n_frames]
     if n_decode_codebooks is not None:
-        codes = codes[:, :n_decode_codebooks]                 # [1, K, n_frames]
+        codes = codes[:, :n_decode_codebooks]
     wav = decode_audio(codes, sample_rate=24000, device=device)
     return wav
 
 
 # ============================================================================
-#  Diffusion sampling
+#  Diffusion sampling (unchanged)
 # ============================================================================
 @torch.no_grad()
 def sample_diffusion(
@@ -386,23 +370,18 @@ def sample_diffusion(
     latent_scale: float,
     seconds: float = 10.0,
     n_steps: int = 30,
-    sigma_max: float = 80.0,
+    sigma_max: float = 2.0,
     sigma_min: float = 0.002,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> torch.Tensor:
-    """Sample a latent from the diffusion model.
-
-    Returns ``[B=1, T_latent, latent_dim]`` clean latent *z*.
-    (Caller passes it to ``decode_from_z`` for the full audio pipeline.)
-    """
     T_frames = int(seconds * FRAME_RATE)
     T_latent = (T_frames + ae.config.downsample - 1) // ae.config.downsample
     latent_dim = ae.config.latent_dim
     shape = (1, T_latent, latent_dim)
 
     sigmas = karras_sigmas(n_steps, sigma_min=sigma_min, sigma_max=sigma_max, device=device)
-    z_norm = dpmpp_2m_karras(dit, shape, sigmas, device=device)
-    z = z_norm * latent_scale  # un-scale to AE latent space
+    z_norm = dpmpp_2m_karras(dit, shape, sigmas)
+    z = z_norm * latent_scale
     return z
 
 
@@ -413,11 +392,6 @@ def decode_from_z(
     seconds: float | None = None,
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
 ) -> torch.Tensor:
-    """Decode a latent ``[1, T_latent, latent_dim]`` to waveform ``[T]``.
-
-    If *seconds* is given the target frame count = ``int(seconds * 75)``;
-    otherwise uses the latent's existing T.
-    """
     ae = ae.to(device)
     ae.eval()
     if seconds is not None:
@@ -425,9 +399,9 @@ def decode_from_z(
     else:
         T_target = None
     logits = ae.decode(z, T_target=T_target)
-    codes = logits.argmax(dim=-1)                           # [1, T, n_q]
-    codes = codes[0].t().contiguous()                       # [n_q, T]
-    codes = codes.unsqueeze(0)                               # [1, n_q, T]
+    codes = logits.argmax(dim=-1)
+    codes = codes[0].t().contiguous()
+    codes = codes.unsqueeze(0)
     wav = decode_audio(codes, sample_rate=24000, device=device)
     return wav
 
@@ -436,70 +410,107 @@ def decode_from_z(
 #  CLI
 # ============================================================================
 def _cli() -> None:
-    """CLI: load a checkpoint and generate audio.
-
-    Run:  python -m src.generate --checkpoint checkpoints/lm_step50000.pt
-          --out generated.wav --seconds 10 --temperature 1.0 --top_p 0.9
-
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. import argparse
-    2. parser:
-       --checkpoint (required)   path to .pt checkpoint
-       --out (default "generated.wav")
-       --seconds (default 10.0)
-       --temperature (default 1.0)
-       --top_k (default 0 = disabled)
-       --top_p (default 0.9)
-       --device (default "cuda if available else cpu")
-       --seed (optional, for reproducibility)
-    3. Load checkpoint:
-    ckpt = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
-         config = ckpt["config"]   # ModelConfig
-         model = AudioLM(config).to(args.device)
-         model.load_state_dict(ckpt["model"])
-         model.eval()
-    4. if args.seed: torch.manual_seed(args.seed)
-    5. wav = generate_audio(model, seconds=args.seconds, temperature=...,
-                            top_k=..., top_p=..., device=args.device)
-    6. save_audio(wav, args.out, sample_rate=24000)
-    7. print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
-    """
-    import argparse
     import sys as _sys
 
-    # Checkpoint unpickling: TrainConfig is pickled as __main__.TrainConfig.
     from .train import TrainConfig as _TrainConfig
     torch.serialization.add_safe_globals([(_TrainConfig, "__main__.TrainConfig"), _TrainConfig])
     setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", _TrainConfig)
 
-    parser = argparse.ArgumentParser(description="Generate audio from trained AudioLM")
+    import argparse
+    parser = argparse.ArgumentParser(description="Generate audio from trained AudioLM or DiT")
     parser.add_argument("--checkpoint", required=True, type=str)
     parser.add_argument("--out", type=str, default="generated.wav")
     parser.add_argument("--seconds", type=float, default=10.0)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top_k", type=int, default=0)
     parser.add_argument("--top_p", type=float, default=0.9)
-    parser.add_argument("--repetition_penalty", type=float, default=1.0,
-                        help="Penalize repeated tokens (1.0=disabled, >1.0=discourage)")
+    parser.add_argument("--repetition_penalty", type=float, default=1.0)
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--use_ema", action="store_true",
-                        help="Use EMA weights if available in checkpoint")
-    parser.add_argument("--n_decode_codebooks", type=int, default=None,
-                        help="Decode with only the first N codebooks "
-                             "(all codebooks are still sampled to keep the model in-distribution). "
-                             "e.g. 2 to remove noisy high codebooks.")
+    parser.add_argument("--no_ema", action="store_true",
+                        help="Disable EMA weights (default: use EMA if available)")
+    parser.add_argument("--n_decode_codebooks", type=int, default=None)
+    # Diffusion-specific args
+    parser.add_argument("--ae_checkpoint", type=str, default=None)
+    parser.add_argument("--n_steps", type=int, default=30)
+    parser.add_argument("--latent_scale", type=float, default=1.0)
+    parser.add_argument("--sigma_max", type=float, default=2.0)
     args = parser.parse_args()
 
     ckpt = torch.load(args.checkpoint, map_location=args.device)
-    config = ckpt["config"]
-    if "coarse" in ckpt:
+    config = ckpt.get("config", None)
+
+    if "dit" in ckpt:
+        from .dit import DiT, DiTConfig
+        from .latent_ae import LatentAE, LatentAEConfig
+
+        ae_cfg_dict = ckpt.get("ae_config", {})
+        sd = ckpt["dit"]
+        if any(k.startswith("_orig_mod.") for k in sd):
+            sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+        if "input_proj.weight" in sd:
+            latent_dim = sd["input_proj.weight"].shape[1]
+        else:
+            latent_dim = ae_cfg_dict.get("latent_dim", 768)
+        dit_cfg = DiTConfig(latent_dim=latent_dim)
+        model = DiT(dit_cfg).to(args.device)
+
+        use_ema = not args.no_ema
+        if use_ema and "ema_model" in ckpt:
+            ema_sd = ckpt["ema_model"]
+            if any(k.startswith("_orig_mod.") for k in ema_sd):
+                ema_sd = {k.replace("_orig_mod.", "", 1): v for k, v in ema_sd.items()}
+            model.load_state_dict(ema_sd)
+            print("using EMA weights (DiT)")
+        else:
+            model.load_state_dict(sd)
+        model.eval()
+
+        if not args.ae_checkpoint:
+            from pathlib import Path as _Path
+            ckpt_dir = _Path(args.checkpoint).parent
+            for name in ("ae_best.pt", "ae_last.pt"):
+                candidate = ckpt_dir / name
+                if candidate.exists():
+                    args.ae_checkpoint = str(candidate)
+                    break
+        if not args.ae_checkpoint:
+            print("ERROR: DiT checkpoint requires --ae_checkpoint or ae_best.pt sibling")
+            _sys.exit(1)
+
+        ae_ckpt = torch.load(args.ae_checkpoint, map_location=args.device, weights_only=False)
+        ae_sd = ae_ckpt.get("model", ae_ckpt)
+        if any(k.startswith("_orig_mod.") for k in ae_sd):
+            ae_sd = {k.replace("_orig_mod.", "", 1): v for k, v in ae_sd.items()}
+        latent_proj_w = ae_sd["latent_proj.weight"]
+        latent_unproj_w = ae_sd["latent_unproj.weight"]
+        ae_cfg = LatentAEConfig(
+            d_model=latent_proj_w.size(1),
+            latent_dim=latent_unproj_w.size(1),
+            downsample=ae_cfg_dict.get("downsample", 2),
+            n_blocks=ae_cfg_dict.get("n_blocks", 2),
+        )
+        ae = LatentAE(ae_cfg).to(args.device)
+        ae.load_state_dict(ae_sd)
+        ae.eval()
+
+        latent_scale = ckpt.get("latent_scale", args.latent_scale)
+        print(f"DiT checkpoint loaded (latent_scale={latent_scale:.4f})")
+
+        if args.seed is not None:
+            torch.manual_seed(args.seed)
+
+        z = sample_diffusion(model, ae, latent_scale, seconds=args.seconds,
+                             n_steps=args.n_steps, sigma_max=args.sigma_max,
+                             device=args.device)
+        wav = decode_from_z(z, ae, seconds=args.seconds, device=args.device)
+        save_audio(wav, args.out, sample_rate=24000)
+        print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
+        return
+
+    elif "coarse" in ckpt:
         n_coarse = config.coarse_codebooks if hasattr(config, "coarse_codebooks") else 2
-        # Infer fine codebook count from the fine module's state dict
-        # (handles old checkpoints whose TrainConfig lacks fine_codebooks)
         fine_lm_keys = [k for k in ckpt["fine"] if k.startswith("lm_heads.")]
         if fine_lm_keys:
             n_fine = max(int(k.split(".")[1]) for k in fine_lm_keys) + 1
@@ -521,7 +532,8 @@ def _cli() -> None:
         )
         model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(args.device)
         model.coarse.load_state_dict(ckpt["coarse"])
-        if args.use_ema and "ema_model" in ckpt:
+        use_ema = not args.no_ema
+        if use_ema and "ema_model" in ckpt:
             ema_sd = ckpt["ema_model"]
             coarse_sd = {k.replace("coarse.", "", 1): v for k, v in ema_sd.items() if k.startswith("coarse.")}
             fine_sd = {k.replace("fine.", "", 1): v for k, v in ema_sd.items() if k.startswith("fine.")}
@@ -532,12 +544,24 @@ def _cli() -> None:
             model.fine.load_state_dict(ckpt["fine"])
         model.eval()
     else:
+        from .model import _LegacyParallelAudioLM
         model_weight_key = "model"
-        if args.use_ema and "ema_model" in ckpt:
+        use_ema = not args.no_ema
+        if use_ema and "ema_model" in ckpt:
             model_weight_key = "ema_model"
             print("using EMA weights")
-        model = AudioLM(config).to(args.device)
-        model.load_state_dict(ckpt[model_weight_key])
+        model_sd = ckpt[model_weight_key]
+        if any(k.startswith("_orig_mod.") for k in model_sd):
+            model_sd = {k.replace("_orig_mod.", "", 1): v for k, v in model_sd.items()}
+        # Detect checkpoint type: delay-pattern vs parallel-head
+        if "delay_emb.weight" in model_sd:
+            model = AudioLM(ModelConfig()).to(args.device)
+        else:
+            n_cb = max(int(k.split(".")[1]) for k in model_sd
+                       if k.startswith("token_emb.")) + 1
+            cfg = ModelConfig(n_codebooks=n_cb)
+            model = _LegacyParallelAudioLM(cfg).to(args.device)
+        model.load_state_dict(model_sd)
         model.eval()
 
     if args.seed is not None:

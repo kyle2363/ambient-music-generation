@@ -8,7 +8,8 @@ import pytest
 import soundfile as sf
 import torch
 
-from src.dataset import AudioCodeDataset, LM_N_CODEBOOKS, precompute_cache
+from src.dataset import AudioCodeDataset, precompute_cache
+from src.encode import LM_N_CODEBOOKS
 
 SAMPLE_RATE = 24000
 
@@ -20,18 +21,19 @@ def _make_sine_wav(path: Path, duration_sec: float = 16.0) -> None:
 
 
 def _dummy_encode(wav, sample_rate, device="cpu", bandwidth=3.0):
-    """Return fake codes [B, n_q, T_frames]."""
+    """Return fake codes [B, n_q, T_frames] matching wav length."""
     if wav.ndim == 3:
         B = wav.shape[0]
+        T = wav.shape[-1]
     else:
         B = 1
-    clip_samples = int(10.0 * SAMPLE_RATE)
-    n_frames = clip_samples // 320
+        T = wav.shape[-1]
+    n_frames = max(1, T // 320)
     codes = torch.randint(0, 1024, (B, LM_N_CODEBOOKS, n_frames), dtype=torch.long)
     return codes
 
 
-def test_precompute_cache_multi_clip(monkeypatch, tmp_path):
+def test_precompute_cache_full_song(monkeypatch, tmp_path):
     monkeypatch.setattr("src.dataset.encode_audio", _dummy_encode)
     audio_dir = tmp_path / "audio"
     cache_dir = tmp_path / "cache"
@@ -41,7 +43,8 @@ def test_precompute_cache_multi_clip(monkeypatch, tmp_path):
     precompute_cache(
         audio_dir=str(audio_dir),
         cache_dir=str(cache_dir),
-        max_clips=128,
+        min_rms=0.0,
+        max_seconds=600,
         device="cpu",
     )
 
@@ -52,18 +55,17 @@ def test_precompute_cache_multi_clip(monkeypatch, tmp_path):
 
     with open(idx_path) as f:
         index = json.load(f)
-    assert len(index["files"]) == 1, f"expected 1 entry, got {len(index['files'])}"
-    assert index["files"][0]["stem"].endswith("_c00")
+    assert "songs" in index, f"expected 'songs' key, got keys {list(index.keys())}"
+    assert len(index["songs"]) == 1, f"expected 1 song entry, got {len(index['songs'])}"
     assert index["n_q"] == LM_N_CODEBOOKS
+    assert "rms" in index["songs"][0], "expected rms in song entry"
 
     ds = AudioCodeDataset(str(cache_dir))
-    assert len(ds) == 1
-    for i in range(1):
-        clip = ds[i]
-        assert clip.ndim == 2, f"expected 2-D, got shape {tuple(clip.shape)}"
-        assert clip.dtype == torch.long
-        assert clip.shape[-1] == LM_N_CODEBOOKS, \
-            f"expected n_q={LM_N_CODEBOOKS}, got {clip.shape[-1]}"
+    clip = ds[0]
+    assert clip.ndim == 2, f"expected 2-D, got shape {tuple(clip.shape)}"
+    assert clip.dtype == torch.long
+    assert clip.shape[-1] == LM_N_CODEBOOKS, \
+        f"expected n_q={LM_N_CODEBOOKS}, got {clip.shape[-1]}"
 
 
 def test_precompute_cache_short_song(monkeypatch, tmp_path):
@@ -76,7 +78,8 @@ def test_precompute_cache_short_song(monkeypatch, tmp_path):
     precompute_cache(
         audio_dir=str(audio_dir),
         cache_dir=str(cache_dir),
-        max_clips=128,
+        min_rms=0.0,
+        max_seconds=600,
         device="cpu",
     )
 
@@ -87,7 +90,7 @@ def test_precompute_cache_short_song(monkeypatch, tmp_path):
 
     with open(idx_path) as f:
         index = json.load(f)
-    assert len(index["files"]) == 1, f"expected 1 clipped file, got {len(index['files'])}"
+    assert len(index["songs"]) == 1, f"expected 1 song, got {len(index['songs'])}"
 
 
 def test_precompute_cache_too_short_skipped(monkeypatch, tmp_path):
@@ -95,12 +98,13 @@ def test_precompute_cache_too_short_skipped(monkeypatch, tmp_path):
     audio_dir = tmp_path / "audio"
     cache_dir = tmp_path / "cache"
     audio_dir.mkdir()
-    _make_sine_wav(audio_dir / "too_short.wav", duration_sec=3.0)
+    _make_sine_wav(audio_dir / "too_short.wav", duration_sec=1.0)
 
     precompute_cache(
         audio_dir=str(audio_dir),
         cache_dir=str(cache_dir),
-        max_clips=128,
+        min_rms=0.0,
+        max_seconds=600,
         device="cpu",
     )
     bin_path = cache_dir / "cache.bin"

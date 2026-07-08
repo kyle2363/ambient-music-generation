@@ -13,6 +13,7 @@ def _tiny_model() -> AudioLM:
         n_codebooks=4,
         d_model=64,
         n_heads=4,
+        n_kv_heads=4,
         n_layers=2,
         d_ff=256,
         dropout=0.0,
@@ -55,11 +56,11 @@ def test_non_cached_unchanged():
 
 def test_two_stage_sample_shape():
     coarse_cfg = ModelConfig(
-        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_layers=2,
+        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2,
         d_ff=256, dropout=0.0, max_seq_len=512,
     )
     fine_cfg = ModelConfig(
-        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_layers=2,
+        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2,
         d_ff=256, dropout=0.0, max_seq_len=512,
     )
     model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg)
@@ -71,11 +72,11 @@ def test_two_stage_sample_shape():
 
 def test_two_stage_cache_equivalence():
     coarse_cfg = ModelConfig(
-        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_layers=2,
+        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2,
         d_ff=256, dropout=0.0, max_seq_len=512,
     )
     fine_cfg = ModelConfig(
-        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_layers=2,
+        vocab_size=1025, n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2,
         d_ff=256, dropout=0.0, max_seq_len=512,
     )
     model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg)

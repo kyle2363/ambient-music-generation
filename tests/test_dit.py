@@ -23,12 +23,12 @@ def test_shapes():
 
 
 def test_param_count():
-    """Param count is in the 75-95M range."""
+    """Param count is in the 180-250M range (new larger DiT)."""
     cfg = DiTConfig()
     dit = DiT(cfg)
     n = dit.num_params()
     print(f"DiT params: {n/1e6:.2f}M")
-    assert 75e6 < n < 95e6, f"Param count {n/1e6:.2f}M outside [75M, 95M]"
+    assert 180e6 < n < 250e6, f"Param count {n/1e6:.2f}M outside [180M, 250M]"
 
 
 def test_identity_init():

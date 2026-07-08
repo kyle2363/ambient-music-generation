@@ -14,7 +14,9 @@ import pytest
 import torch
 
 from src.model import AudioLM, ModelConfig, lm_loss, weighted_lm_loss
-from src.model import FineAudioLM, CoarseToFineAudioLM
+from src.model import FineAudioLM, CoarseToFineAudioLM, _LegacyParallelAudioLM
+from src.delay_pattern import build_delay_input
+from src.encode import CODEBOOK_SIZE
 
 
 # ----------------------------------------------------------------------------
@@ -24,24 +26,24 @@ def test_model_param_count():
     config = ModelConfig()
     model = AudioLM(config)
     n = model.num_params()
-    # Target ~24M params with GQA 4 kv-heads + untied lm_head. Allow a range.
-    # Updated upper bound for 8L/768 config (~54M).
-    assert 22e6 < n < 80e6, f"param count {n/1e6:.1f}M outside [22, 80]M range"
+    assert 25e6 < n < 100e6, f"param count {n/1e6:.1f}M outside [25, 100]M range"
 
 
 # ----------------------------------------------------------------------------
-#  Test 2: forward pass produces correct output shape.
+#  Test 2: forward pass produces correct output shape (delay-pattern flat).
 # ----------------------------------------------------------------------------
 def test_model_forward_shape():
     config = ModelConfig()
     model = AudioLM(config)
     model.eval()
     B, T, n_q = 2, 16, config.n_codebooks
-    tokens = torch.randint(0, config.vocab_size, (B, T, n_q))
+    codes = torch.randint(0, config.vocab_size - 1, (B, T, n_q))
+    flat_inp = build_delay_input(codes.permute(0, 2, 1), pad_token=CODEBOOK_SIZE)
     with torch.no_grad():
-        logits = model(tokens)
-    assert logits.shape == (B, T, n_q, config.vocab_size), \
-        f"bad shape {tuple(logits.shape)}"
+        logits = model(flat_inp)
+    assert logits.dim() == 3, f"expected 3D, got {logits.dim()}D"
+    assert logits.shape[0] == B
+    assert logits.shape[2] == config.vocab_size
 
 
 # ----------------------------------------------------------------------------
@@ -52,32 +54,34 @@ def test_model_causal():
     model = AudioLM(config)
     model.eval()
     B, T, n_q = 1, 8, config.n_codebooks
-    tokens = torch.randint(0, config.vocab_size, (B, T, n_q))
+    codes = torch.randint(0, config.vocab_size - 1, (B, T, n_q))
+    flat_inp = build_delay_input(codes.permute(0, 2, 1), pad_token=CODEBOOK_SIZE)
+    half_len = flat_inp.size(1) // 2
     with torch.no_grad():
-        logits_full = model(tokens)
-        logits_prefix = model(tokens[:, :T // 2])
-    # The first half of the full forward should match the prefix forward.
-    diff = (logits_full[:, :T // 2] - logits_prefix).abs().max().item()
+        logits_full = model(flat_inp)
+        logits_prefix = model(flat_inp[:, :half_len])
+    diff = (logits_full[:, :half_len] - logits_prefix).abs().max().item()
     assert diff < 1e-4, f"model is not causal: max diff {diff}"
 
 
 # ----------------------------------------------------------------------------
-#  Test 4: loss is a finite scalar.
+#  Test 4: loss is a finite scalar (delay-pattern flat).
 # ----------------------------------------------------------------------------
 def test_lm_loss_finite():
     config = ModelConfig()
     model = AudioLM(config)
     B, T, n_q = 2, 16, config.n_codebooks
-    tokens = torch.randint(0, config.vocab_size, (B, T, n_q))
-    logits = model(tokens)
-    targets = torch.randint(0, config.vocab_size, (B, T, n_q))
+    codes = torch.randint(0, config.vocab_size - 1, (B, T, n_q))
+    flat_inp = build_delay_input(codes.permute(0, 2, 1), pad_token=CODEBOOK_SIZE)
+    logits = model(flat_inp)               # [B, T_flat, vocab]
+    targets = flat_inp.clone()             # [B, T_flat]
     loss = lm_loss(logits, targets)
     assert loss.dim() == 0, "loss should be scalar"
     assert torch.isfinite(loss), "loss is NaN/Inf"
 
 
 # ----------------------------------------------------------------------------
-#  Test 5: weighted_lm_loss produces a scalar.
+#  Test 5: weighted_lm_loss produces a scalar (test legacy 4D codebook path).
 # ----------------------------------------------------------------------------
 def test_weighted_lm_loss_finite():
     logits = torch.randn(2, 8, 4, 1025)
@@ -96,8 +100,8 @@ def test_weighted_lm_loss_finite():
 #  Test 6: FineAudioLM builds and produces correct shapes.
 # ----------------------------------------------------------------------------
 def test_fine_audio_lm_build():
-    coarse_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256)
-    fine_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256)
+    coarse_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256)
+    fine_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256)
     fine = FineAudioLM(config=fine_cfg, coarse_d_model=64)
     B, T = 2, 8
     tokens = torch.randint(0, coarse_cfg.vocab_size, (B, T, 2))
@@ -112,7 +116,7 @@ def test_fine_audio_lm_build():
 # ----------------------------------------------------------------------------
 def test_fine_audio_lm_forward_shape():
     fine = FineAudioLM(
-        config=ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256),
+        config=ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256),
         coarse_d_model=64,
     )
     fine.eval()
@@ -128,8 +132,8 @@ def test_fine_audio_lm_forward_shape():
 #  Test 8: CoarseToFineAudioLM builds, param count, forward shape.
 # ----------------------------------------------------------------------------
 def test_coarse_to_fine_param_count():
-    coarse_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256)
-    fine_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256)
+    coarse_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256)
+    fine_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256)
     model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg)
     n = model.num_params()
     # Two tiny models should be in a reasonable range
@@ -137,8 +141,8 @@ def test_coarse_to_fine_param_count():
 
 
 def test_coarse_to_fine_forward_shape():
-    coarse_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256)
-    fine_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_layers=2, d_ff=256)
+    coarse_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256)
+    fine_cfg = ModelConfig(n_codebooks=2, d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256)
     model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg)
     model.eval()
     B, T = 2, 8

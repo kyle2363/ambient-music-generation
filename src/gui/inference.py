@@ -7,8 +7,10 @@ import numpy as np
 import torch
 
 from ..model import AudioLM, ModelConfig, CoarseToFineAudioLM
+from ..dit import DiT, DiTConfig
+from ..latent_ae import LatentAE, LatentAEConfig
 from ..encode import FRAME_RATE
-from ..generate import generate_audio
+from ..generate import generate_audio, sample_diffusion, decode_from_z
 from ..train import TrainConfig
 
 
@@ -18,27 +20,162 @@ torch.serialization.add_safe_globals([(TrainConfig, "__main__.TrainConfig"), Tra
 # Also inject into __main__ so find_class can resolve it.
 setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", TrainConfig)
 
-ModelT = AudioLM | CoarseToFineAudioLM
+ModelT = AudioLM | CoarseToFineAudioLM | DiT
 _model_cache: dict[str, ModelT] = {}
+_ae_cache: dict[str, LatentAE] = {}
 
 CHECKPOINT_DIR = Path(__file__).resolve().parent.parent.parent / "checkpoints"
 
 
-def get_available_checkpoints() -> list[str]:
-    if not CHECKPOINT_DIR.exists():
+def get_available_checkpoints(directory: str | Path | None = None) -> list[str]:
+    d = Path(directory) if directory else CHECKPOINT_DIR
+    if not d.exists():
         return []
-    files = sorted(CHECKPOINT_DIR.glob("*.pt"), key=lambda f: f.stat().st_mtime, reverse=True)
+    files = sorted(d.glob("*.pt"), key=lambda f: f.stat().st_mtime, reverse=True)
     return [str(f) for f in files]
 
 
-def load_checkpoint(path: str | Path, device: str = "cpu", use_ema: bool = False) -> ModelT:
-    path = str(Path(path).resolve())
-    if path in _model_cache and not use_ema:
-        model = _model_cache[path].to(device)
-        return model
+def get_available_ae_checkpoints(directory: str | Path | None = None) -> list[str]:
+    d = Path(directory) if directory else CHECKPOINT_DIR
+    if not d.exists():
+        return []
+    files = sorted(d.glob("ae*.pt"), key=lambda f: f.stat().st_mtime, reverse=True)
+    return [str(f) for f in files]
 
-    ckpt = torch.load(path, map_location=device)
-    if "coarse" in ckpt:
+
+def detect_checkpoint_type(path: str | Path) -> str:
+    """Peek at checkpoint keys to determine model type without loading weights.
+
+    Returns one of: 'dit', 'two_stage', 'single'.
+    """
+    try:
+        ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
+        if "dit" in ckpt:
+            return "dit"
+        if "coarse" in ckpt:
+            return "two_stage"
+        return "single"
+    except Exception:
+        return "single"
+
+
+def _strip_orig_mod(sd: dict) -> dict:
+    if any(k.startswith("_orig_mod.") for k in sd):
+        return {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+    return sd
+
+
+def _find_ae_checkpoint(dit_path: str | Path) -> str | None:
+    """Try to find an AE checkpoint sibling to the DiT checkpoint."""
+    dit_path = Path(dit_path)
+    candidates = [
+        dit_path.parent / "ae_best.pt",
+        dit_path.parent / "ae_last.pt",
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return None
+
+
+def load_ae_checkpoint(path: str | Path, device: str = "cpu",
+                       ae_config: dict | None = None) -> LatentAE:
+    """Load a LatentAE from a standalone AE checkpoint."""
+    path = str(Path(path).resolve())
+    if path in _ae_cache:
+        return _ae_cache[path].to(device)
+
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+    sd = ckpt.get("model", ckpt)
+    sd = _strip_orig_mod(sd)
+
+    # Try to build config from the AE checkpoint's own TrainConfig first,
+    # then fall back to the ae_config dict from the DiT checkpoint,
+    # then infer from weight shapes.
+    train_cfg = ckpt.get("config")
+    cfg_kwargs: dict = {}
+    if train_cfg and hasattr(train_cfg, "ae_d_model"):
+        cfg_kwargs = dict(
+            d_model=train_cfg.ae_d_model,
+            latent_dim=train_cfg.ae_latent_dim,
+            downsample=train_cfg.ae_downsample,
+            n_blocks=getattr(train_cfg, "ae_n_blocks", 2),
+        )
+    elif ae_config:
+        cfg_kwargs = dict(
+            d_model=ae_config.get("d_model", 1024),
+            latent_dim=ae_config.get("latent_dim", 768),
+            downsample=ae_config.get("downsample", 2),
+            n_blocks=ae_config.get("n_blocks", 2),
+        )
+    # Override config from actual weight shapes when possible
+    if "token_emb.weight" in sd:
+        cfg_kwargs["d_model"] = sd["token_emb.weight"].shape[1]
+        cfg_kwargs["vocab_size"] = sd["token_emb.weight"].shape[0]
+    if "latent_unproj.weight" in sd:
+        cfg_kwargs["latent_dim"] = sd["latent_unproj.weight"].shape[1]
+
+    cfg = LatentAEConfig(**cfg_kwargs)
+    ae = LatentAE(cfg).to(device)
+    ae.load_state_dict(sd)
+    ae.eval()
+    _ae_cache[path] = ae
+    return ae
+
+
+def load_checkpoint(path: str | Path, device: str = "cpu",
+                    use_ema: bool = False,
+                    ae_path: str | None = None) -> tuple[ModelT, LatentAE | None]:
+    """Load a model checkpoint.
+
+    Returns (model, ae) where ae is None for non-diffusion checkpoints.
+    """
+    path = str(Path(path).resolve())
+    cache_key = f"{path}|ema={use_ema}"
+    if cache_key in _model_cache:
+        model = _model_cache[cache_key].to(device)
+        # Return cached AE if this is a diffusion checkpoint
+        ae = _ae_cache.get(path + "|ae")
+        if ae is not None:
+            ae = ae.to(device)
+        return model, ae
+
+    ckpt = torch.load(path, map_location=device, weights_only=False)
+
+    if "dit" in ckpt:
+        # --- Diffusion checkpoint ---
+        ae_cfg_dict = ckpt.get("ae_config", {})
+        # Infer latent_dim from actual weights when possible,
+        # because ae_config.latent_dim is the AE's dim, not necessarily the DiT's.
+        dit_sd = _strip_orig_mod(ckpt.get("dit", {}))
+        if "input_proj.weight" in dit_sd:
+            latent_dim = dit_sd["input_proj.weight"].shape[1]
+        else:
+            latent_dim = ae_cfg_dict.get("latent_dim", 768)
+        dit_cfg = DiTConfig(latent_dim=latent_dim)
+        model = DiT(dit_cfg).to(device)
+
+        sd = _strip_orig_mod(ckpt["dit"])
+        if use_ema and "ema_model" in ckpt:
+            sd = _strip_orig_mod(ckpt["ema_model"])
+        model.load_state_dict(sd)
+        model.eval()
+
+        # Load AE from separate checkpoint
+        ae: LatentAE | None = None
+        resolved_ae_path = ae_path or _find_ae_checkpoint(path)
+        if resolved_ae_path:
+            try:
+                ae = load_ae_checkpoint(resolved_ae_path, device, ae_cfg_dict)
+                _ae_cache[path + "|ae"] = ae
+            except Exception as e:
+                print(f"Warning: could not load AE checkpoint {resolved_ae_path}: {e}")
+
+        _model_cache[cache_key] = model
+        return model, ae
+
+    elif "coarse" in ckpt:
+        # --- Two-stage AR checkpoint ---
         train_cfg = ckpt.get("config", None)
         n_coarse = train_cfg.coarse_codebooks if train_cfg else 2
         n_fine = train_cfg.fine_codebooks if train_cfg else 4
@@ -58,27 +195,25 @@ def load_checkpoint(path: str | Path, device: str = "cpu", use_ema: bool = False
         )
         model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         if use_ema and "ema_model" in ckpt:
-            sd = ckpt["ema_model"]
-            if any(k.startswith("_orig_mod.") for k in sd):
-                sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+            sd = _strip_orig_mod(ckpt["ema_model"])
             model.load_state_dict(sd)
         else:
             model.coarse.load_state_dict(ckpt["coarse"])
             model.fine.load_state_dict(ckpt["fine"])
     else:
+        # --- Single-stage AR checkpoint ---
         model = AudioLM(ModelConfig()).to(device)
         state_dict = ckpt["ema_model"] if (use_ema and "ema_model" in ckpt) else ckpt["model"]
-        if any(k.startswith("_orig_mod.") for k in state_dict):
-            state_dict = {k.replace("_orig_mod.", "", 1): v for k, v in state_dict.items()}
-        model.load_state_dict(state_dict)
+        model.load_state_dict(_strip_orig_mod(state_dict))
+
     model.eval()
     if not use_ema:
-        _model_cache[path] = model
-    return model
+        _model_cache[cache_key] = model
+    return model, None
 
 
 def run_generate(
-    model: ModelT,
+    model: AudioLM | CoarseToFineAudioLM,
     seconds: float = 10.0,
     temperature: float = 1.0,
     top_k: int = 0,
@@ -86,6 +221,7 @@ def run_generate(
     seed: int | None = None,
     device: str = "cpu",
     rep_penalty: float = 1.0,
+    n_decode_codebooks: int | None = None,
 ) -> np.ndarray:
     n_q = model.config.n_codebooks
     n_frames = int(seconds * FRAME_RATE)
@@ -108,6 +244,26 @@ def run_generate(
         top_p=top_p,
         device=device,
         rep_penalty=rep_penalty,
+        n_decode_codebooks=n_decode_codebooks,
     )
+    wav = wav.squeeze(0).cpu().numpy().astype(np.float32)
+    return wav
+
+
+def run_diffusion_generate(
+    dit: DiT,
+    ae: LatentAE,
+    latent_scale: float,
+    seconds: float = 10.0,
+    n_steps: int = 30,
+    seed: int | None = None,
+    device: str = "cpu",
+) -> np.ndarray:
+    if seed is not None:
+        torch.manual_seed(seed)
+
+    z = sample_diffusion(dit, ae, latent_scale, seconds=seconds,
+                         n_steps=n_steps, device=device)
+    wav = decode_from_z(z, ae, seconds=seconds, device=device)
     wav = wav.squeeze(0).cpu().numpy().astype(np.float32)
     return wav

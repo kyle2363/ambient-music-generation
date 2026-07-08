@@ -18,7 +18,7 @@ import numpy as np
 # ============================================================================
 SAMPLE_RATE: int = 24_000
 MONO: bool = True
-LM_N_CODEBOOKS: int = 6
+LM_N_CODEBOOKS: int = 4
 CODEBOOK_SIZE: int = 1024
 FRAME_RATE: int = 75
 TARGET_BANDWIDTH: float = 6.0

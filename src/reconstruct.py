@@ -42,8 +42,10 @@ def reconstruct(
     # --- Build AE ---
     ae_cfg = LatentAEConfig(
         latent_dim=train_cfg.ae_latent_dim,
+        d_model=getattr(train_cfg, 'ae_d_model', 1280),
         kl_beta=train_cfg.ae_kl_beta,
-        downsample=getattr(train_cfg, 'ae_downsample', 4),
+        downsample=getattr(train_cfg, 'ae_downsample', 2),
+        n_blocks=getattr(train_cfg, "ae_n_blocks", 2),
     )
     model = LatentAE(ae_cfg).to(device)
     model.eval()
@@ -51,10 +53,14 @@ def reconstruct(
     # Strip _orig_mod. prefix from compiled checkpoints
     state = {k.replace("_orig_mod.", ""): v for k, v in state.items()}
     model.load_state_dict(state)
-    print(f"Loaded AE checkpoint (step {ckpt.get('step', '?')}, val_loss {ckpt.get('val_loss', '?'):.4f})")
+    print(f"Loaded AE checkpoint (step {ckpt.get('step', '?')}, val_loss {ckpt.get('val_loss', 0.0):.4f})")
 
     # --- Load audio & encode ---
     wav, sr = load_audio(audio_path, sample_rate=SAMPLE_RATE)
+    # Truncate to first 2 minutes (120 s)
+    max_samples = 120 * sr
+    if wav.shape[-1] > max_samples:
+        wav = wav[..., :max_samples]
     codes = encode_audio(wav, sr, device=device)          # [1, n_q, T_frames]
     print(f"Audio: {codes.shape[-1]} frames = {codes.shape[-1] / 75:.1f}s")
 

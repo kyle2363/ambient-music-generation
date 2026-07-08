@@ -10,8 +10,14 @@ import soundfile as sf
 import torch
 
 from src.model import AudioLM, ModelConfig, CoarseToFineAudioLM
+from src.dit import DiT, DiTConfig
+from src.latent_ae import LatentAE, LatentAEConfig
 from src.train import TrainConfig
-from src.gui.inference import get_available_checkpoints, load_checkpoint, run_generate
+from src.gui.inference import (
+    get_available_checkpoints, load_checkpoint, run_generate,
+    run_diffusion_generate, detect_checkpoint_type,
+    get_available_ae_checkpoints,
+)
 from src.gui.audio_io import save_wav
 
 
@@ -45,7 +51,8 @@ def test_load_checkpoint_roundtrip(tmp_path):
     path = tmp_path / "good.pt"
     torch.save({"model": model.state_dict(), "step": 100, "config": train_cfg}, path)
 
-    loaded = load_checkpoint(str(path), device="cpu")
+    loaded, ae = load_checkpoint(str(path), device="cpu")
+    assert ae is None
     assert isinstance(loaded, AudioLM)
     assert loaded.config.d_model == ModelConfig().d_model
     assert loaded.config.n_layers == ModelConfig().n_layers
@@ -79,7 +86,8 @@ def test_load_two_stage_checkpoint(tmp_path):
         "step": 100, "config": train_cfg,
     }, path)
 
-    loaded = load_checkpoint(str(path), device="cpu")
+    loaded, ae = load_checkpoint(str(path), device="cpu")
+    assert ae is None
     assert hasattr(loaded, "coarse"), "loaded model should have .coarse"
     assert hasattr(loaded, "fine"), "loaded model should have .fine"
     assert loaded.config.n_codebooks == 4
@@ -104,7 +112,8 @@ def test_load_two_stage_checkpoint(tmp_path):
         "fine": model2.fine.state_dict(),
         "step": 100, "config": train_cfg2,
     }, path2)
-    loaded2 = load_checkpoint(str(path2), device="cpu")
+    loaded2, ae2 = load_checkpoint(str(path2), device="cpu")
+    assert ae2 is None
     assert loaded2.config.n_codebooks == 6
 
 
@@ -159,3 +168,116 @@ def test_get_available_checkpoints(tmp_path, monkeypatch):
     p = tmp_path / "a.pt"
     p.write_text("")
     assert get_available_checkpoints() == [str(p)]
+
+
+def test_detect_checkpoint_type(tmp_path):
+    """detect_checkpoint_type correctly identifies checkpoint formats."""
+    # Single-stage AR
+    model = AudioLM(ModelConfig())
+    model.eval()
+    p1 = tmp_path / "single.pt"
+    torch.save({"model": model.state_dict(), "config": TrainConfig()}, p1)
+    assert detect_checkpoint_type(str(p1)) == "single"
+
+    # Two-stage AR
+    coarse_cfg = ModelConfig(n_codebooks=2)
+    fine_cfg = ModelConfig(n_codebooks=4, n_layers=coarse_cfg.n_layers // 2)
+    ctf = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg)
+    ctf.eval()
+    p2 = tmp_path / "two_stage.pt"
+    torch.save({
+        "coarse": ctf.coarse.state_dict(),
+        "fine": ctf.fine.state_dict(),
+        "config": TrainConfig(mode="two_stage"),
+    }, p2)
+    assert detect_checkpoint_type(str(p2)) == "two_stage"
+
+    # DiT
+    dit = DiT(DiTConfig(latent_dim=64))
+    dit.eval()
+    p3 = tmp_path / "dit.pt"
+    torch.save({
+        "dit": dit.state_dict(),
+        "ae_config": {"d_model": 64, "latent_dim": 64, "downsample": 2},
+        "latent_scale": 1.0,
+        "config": TrainConfig(mode="diffusion"),
+    }, p3)
+    assert detect_checkpoint_type(str(p3)) == "dit"
+
+
+def test_load_dit_checkpoint(tmp_path):
+    """Loading a DiT checkpoint returns (DiT, None) when no AE checkpoint exists."""
+    dit = DiT(DiTConfig(latent_dim=64))
+    dit.eval()
+    path = tmp_path / "dit.pt"
+    torch.save({
+        "dit": dit.state_dict(),
+        "ae_config": {"d_model": 64, "latent_dim": 64, "downsample": 2},
+        "latent_scale": 1.0,
+        "config": TrainConfig(mode="diffusion"),
+    }, path)
+
+    loaded, ae = load_checkpoint(str(path), device="cpu")
+    assert isinstance(loaded, DiT)
+    assert ae is None  # no AE checkpoint sibling
+
+
+def test_load_dit_checkpoint_with_ae(tmp_path):
+    """Loading a DiT checkpoint with a matching ae_best.pt returns both models."""
+    dit = DiT(DiTConfig(latent_dim=64))
+    dit.eval()
+    ae_cfg = LatentAEConfig(d_model=64, latent_dim=64, downsample=2)
+    ae = LatentAE(ae_cfg)
+    ae.eval()
+
+    dit_path = tmp_path / "dit.pt"
+    torch.save({
+        "dit": dit.state_dict(),
+        "ae_config": {"d_model": 64, "latent_dim": 64, "downsample": 2},
+        "latent_scale": 1.5,
+        "config": TrainConfig(mode="diffusion"),
+    }, dit_path)
+
+    ae_path = tmp_path / "ae_best.pt"
+    torch.save({"model": ae.state_dict()}, ae_path)
+
+    loaded_dit, loaded_ae = load_checkpoint(str(dit_path), device="cpu")
+    assert isinstance(loaded_dit, DiT)
+    assert isinstance(loaded_ae, LatentAE)
+
+
+def test_load_dit_checkpoint_explicit_ae(tmp_path):
+    """Passing ae_path explicitly loads the AE from that path."""
+    dit = DiT(DiTConfig(latent_dim=64))
+    dit.eval()
+    ae_cfg = LatentAEConfig(d_model=64, latent_dim=64, downsample=2)
+    ae = LatentAE(ae_cfg)
+    ae.eval()
+
+    dit_path = tmp_path / "dit.pt"
+    torch.save({
+        "dit": dit.state_dict(),
+        "ae_config": {"d_model": 64, "latent_dim": 64, "downsample": 2},
+        "latent_scale": 1.0,
+        "config": TrainConfig(mode="diffusion"),
+    }, dit_path)
+
+    ae_path = tmp_path / "my_ae.pt"
+    torch.save({"model": ae.state_dict()}, ae_path)
+
+    loaded_dit, loaded_ae = load_checkpoint(str(dit_path), device="cpu", ae_path=str(ae_path))
+    assert isinstance(loaded_dit, DiT)
+    assert isinstance(loaded_ae, LatentAE)
+
+
+def test_get_available_ae_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.gui.inference.CHECKPOINT_DIR", tmp_path)
+    assert get_available_ae_checkpoints() == []
+
+    p = tmp_path / "ae_best.pt"
+    p.write_text("")
+    p2 = tmp_path / "model.pt"
+    p2.write_text("")
+    result = get_available_ae_checkpoints()
+    assert str(p) in result
+    assert str(p2) not in result

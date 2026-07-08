@@ -32,8 +32,27 @@ Run training:
     Run training (6-codebook two-stage):
     .\\.venv\\Scripts\\python.exe -m src.train --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --max_steps 50000 --codebook_weights 1.0 1.5 2.0 2.5 3.0 3.5
 
-    python -m src.train --mode ae --batch_size 8 --grad_accum 4 --max_steps 20000 --out_dir checkpoints_ae
-    python -m src.train --mode diffusion --batch_size 8 --grad_accum 4 --max_steps 50000 --ae_checkpoint checkpoints_ae_goodOne/lm_best.pt --out_dir checkpoints_dit
+    python -m src.train --mode ae --batch_size 8 --grad_accum 4 --max_steps 50000 --lr 3e-4 --ae_n_blocks 4 --ae_codebook_weights 1.0 1.25 1.5 1.75 2.0 2.25 --out_dir checkpoints_ae_v2 --resume checkpoints_ae_v2\\lm_best.pt
+
+    .\\.venv\\Scripts\\python.exe -m src.train --mode diffusion --batch_size 8 --grad_accum 4 --max_steps 20000 --ae_checkpoint checkpoints_ae/lm_best.pt --out_dir checkpoints_dit
+
+    python -m src.train --mode diffusion --batch_size 8 --grad_accum 4 --max_steps 20000 --ae_checkpoint checkpoints_ae_goodOne/lm_best.pt --out_dir checkpoints_dit --resume checkpoints_dit/lm_step4000.pt
+
+    DIAGNOSIS: the above runs produce "wind" artifacts because the training sigma
+    distribution is too narrow (lognormal loc=-1.4 scale=1.0 → median 0.24, 99th pct
+    2.5) and Min-SNR gamma=5 suppresses gradients at the low-sigma (clean-data)
+    regime where temporal structure lives → generated latents have ~zero temporal
+    autocorrelation. To fix, retrain with wider sigma distribution and higher gamma:
+
+    .\\.venv\\Scripts\\python.exe -m src.train --mode diffusion --batch_size 8 --grad_accum 4 --max_steps 20000 --ae_checkpoint checkpoints_ae_v2/lm_best.pt --out_dir checkpoints_dit_v2 --diff_sigma_loc -1.0 --diff_sigma_scale 1.2 --min_snr_gamma 50
+
+    python -m src.train --mode diffusion --batch_size 8 --grad_accum 4 --max_steps 22000 --ae_checkpoint checkpoints_ae_v2/lm_best.pt --out_dir checkpoints_dit_v3 --diff_sigma_loc -1.0 --diff_sigma_scale 1.2 --min_snr_gamma 50 --diff_lr 8e-5 --resume checkpoints_dit_v3/lm_step10000.pt
+
+    .\\.venv\\Scripts\\python.exe -m src.dataset --audio_dir train_data --cache_dir data/encoded_cache --max_clips 128 --augment 0 --device cuda 
+
+    .\\.venv\\Scripts\\python.exe -m src.train --batch_size 8 --grad_accum 4 --max_steps 30000   --mode two_stage --coarse_codebooks 2 --fine_codebooks 2 --resume checkpoints\\lm_best.pt 
+
+    python -m src.train --batch_size 4 --grad_accum 4 --max_steps 30000 --lr 3e-4 --out_dir checkpoints --resume checkpoints\\lm_best.pt 
 
 Run the test:
     .\\.venv\\Scripts\\python.exe -m pytest tests/test_train.py -s
@@ -64,10 +83,11 @@ from .scheduler import (karras_sigmas, lognormal_sigma,
 from .dataset import (
     AudioCodeDataset,
     CACHE_DIR,
+    UniformLengthBatchSampler,
     collate_fn,
-    LM_N_CODEBOOKS,
 )
-from .encode import CODEBOOK_SIZE, SAMPLE_RATE, save_audio
+from .delay_pattern import build_delay_input
+from .encode import CODEBOOK_SIZE, SAMPLE_RATE, LM_N_CODEBOOKS, save_audio
 from .generate import generate_audio
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
@@ -98,59 +118,59 @@ class TrainConfig:
     ema_decay: float = 0.999
     use_ema: bool = True
     eval_generate: bool = True
-    eval_seconds: float = 3.0
+    eval_seconds: float = 6.0
+    eval_max_batches: int = 50
     log_csv: str | None = "checkpoints/training_log.csv"
     resume: str | None = None
     num_workers: int = 2
     prefetch_factor: int = 2
     no_compile: bool = False
-    codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    codebook_weights: tuple = (0.8, 0.9, 1.0, 1.1)
     lr_floor: float = 0.01
     mode: str = "single"
     coarse_codebooks: int = 2
     fine_codebooks: int = 4
-    ae_latent_dim: int = 768
-    ae_kl_beta: float = 1e-4
-    ae_kl_warmup_steps: int = 5000
+    ae_latent_dim: int = 1024
+    ae_kl_beta: float = 5e-4          # moderate KL for smoother latent space
+    ae_kl_warmup_steps: int = 6000
     ae_downsample: int = 2
-    ae_d_model: int = 1024
+    ae_d_model: int = 1280
+    ae_n_blocks: int = 2
+    ae_codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0)
     ae_checkpoint: str | None = None
     latent_scale: float = 0.0        # 0 = auto-calibrate at startup
+    diff_lr: float = 1e-4             # separate LR for diffusion mode
     diff_sigma_min: float = 0.002
-    diff_sigma_max: float = 80.0
+    diff_sigma_max: float = 10.0      # reduced from 80: unit-variance latents
     diff_sigma_loc: float = -1.4
     diff_sigma_scale: float = 1.0
     n_sample_steps: int = 30
+    eval_sigma_max: float = 2.0   # must stay within trained σ range; see sample_diffusion
+    min_snr_gamma: float = 5.0    # Min-SNR clipping threshold (higher = more low-σ gradient)
+    dit_d_model: int = 1024
+    dit_n_heads: int = 16
+    dit_n_kv_heads: int = 8
+    dit_n_layers: int = 12
+    dit_d_ff: int = 4096
+    subset_n: int = 0
+    target_length: int | None = None
 
 
 # ============================================================================
 #  Learning rate schedule (linear warmup + cosine decay)
 # ============================================================================
-def get_lr(step: int, config: TrainConfig) -> float:
-    """Compute the learning rate for a given step.
+def get_lr(step: int, config: TrainConfig, peak_lr: float | None = None) -> float:
+    """Compute learning rate with linear warmup + cosine decay.
 
-    ------------------------------------------------------------------
-    IMPLEMENTATION GUIDE
-    ------------------------------------------------------------------
-    1. if step < config.warmup_steps:
-         # Linear warmup from 0 to config.lr
-         return config.lr * (step / config.warmup_steps)
-    2. if step >= config.max_steps:
-         # After training, return a small floor (or 0)
-         return config.lr * 0.1   # or 0.0
-    3. # Cosine decay from config.lr to ~0 over remaining steps
-         progress = (step - config.warmup_steps) / (config.max_steps - config.warmup_steps)
-         return config.lr * 0.5 * (1.0 + math.cos(math.pi * progress))
-
-    This is the standard GPT-style schedule. The floor at the end (0.1x)
-    can help the model settle; some prefer a hard 0.
+    If *peak_lr* is given it overrides ``config.lr`` (used for per-mode LR).
     """
+    base = peak_lr if peak_lr is not None else config.lr
     if step < config.warmup_steps:
-        return config.lr * (step / config.warmup_steps)
+        return base * (step / config.warmup_steps)
     if step >= config.max_steps:
-         return config.lr * config.lr_floor   
+        return base * config.lr_floor
     progress = (step - config.warmup_steps) / (config.max_steps - config.warmup_steps)
-    return config.lr * 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base * 0.5 * (1.0 + math.cos(math.pi * progress))
     
 
 
@@ -158,28 +178,57 @@ def get_lr(step: int, config: TrainConfig) -> float:
 #  Train one step (forward + backward, no optimizer step)
 # ============================================================================
 def train_step(
-    model: AudioLM | CoarseToFineAudioLM,
+    model: AudioLM,
     tokens: torch.Tensor,
     mask: torch.Tensor,
     pad_token: int,
     label_smooth: float,
-    codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0),
-) -> torch.Tensor:
+    codebook_weights: tuple | None = None,
+) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
+    """​Delay-pattern training step.
+
+    tokens: [B, T, n_q] — parallel codes.
+    Builds the flat delay input, feeds through model, computes CE loss
+    ignoring pad positions in the target.
+
+    Returns (loss, per_cb_losses) where per_cb_losses is a list of n_q
+    scalar tensors (one per codebook) or None when n_q info is unavailable.
+    """
     B, T, n_q = tokens.shape
 
-    bos_frame = torch.full(
-        (B, 1, n_q), pad_token, dtype=tokens.dtype, device=tokens.device
-    )
-    input_tokens = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
+    # Build flat delay sequence [B, (T + n_q - 1) * n_q]
+    # tokens is [B, T, n_q]; build_delay_input expects [B, n_q, T]
+    codes = tokens.transpose(1, 2)
+    flat = build_delay_input(codes, pad_token)
 
-    logits = model(input_tokens, cond_codes=tokens)
-    targets = tokens.masked_fill(~mask.unsqueeze(-1), pad_token)
+    logits = model(flat[:, :-1])
+    tgt = flat[:, 1:]
 
-    loss = weighted_lm_loss(
-        logits, targets, weights=list(codebook_weights),
-        ignore_index=pad_token, label_smoothing=label_smooth,
+    # Mask out pad positions in the target
+    tgt = tgt.masked_fill(tgt == pad_token, pad_token)
+
+    # Per-element CE so we can group by codebook
+    ce_all = F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)),
+        tgt.reshape(-1),
+        ignore_index=pad_token,
+        label_smoothing=label_smooth,
+        reduction="none",
     )
-    return loss
+    valid_mask = (tgt != pad_token).reshape(-1)
+    loss = ce_all[valid_mask].mean()
+
+    # Group per-element losses by codebook: target position p → codebook (p+1) % n_q
+    T_flat = tgt.shape[1]
+    positions = torch.arange(T_flat, device=tgt.device)
+    cb_idx = ((positions + 1) % n_q).unsqueeze(0).expand(B, -1).reshape(-1)[valid_mask]
+    ce_valid = ce_all[valid_mask]
+    per_cb = []
+    for k in range(n_q):
+        mask_k = cb_idx == k
+        per_cb.append(ce_valid[mask_k].mean() if mask_k.sum() > 0 else torch.tensor(0.0, device=tgt.device))
+
+    return loss, per_cb
 
 
 def train_step_ae(
@@ -190,8 +239,9 @@ def train_step_ae(
     label_smooth: float,
     kl_beta: float = 1e-4,
     codebook_weights: tuple | list | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Train one autoencoder step (reconstruction, not next-frame)."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+    """Train one autoencoder step (reconstruction, not next-frame).
+    Returns (total_loss, ce_loss, kl_loss, per_cb_losses)."""
     logits, mu, logvar = model(tokens)
     targets = tokens.masked_fill(~mask.unsqueeze(-1), pad_token)
     total, ce, kl = ae_loss(
@@ -201,7 +251,18 @@ def train_step_ae(
         label_smoothing=label_smooth,
         codebook_weights=codebook_weights,
     )
-    return total, ce, kl
+    # Per-codebook CE
+    n_q = logits.size(2)
+    per_cb = []
+    for k in range(n_q):
+        cb_ce = F.cross_entropy(
+            logits[:, :, k].reshape(-1, logits.size(-1)),
+            targets[:, :, k].reshape(-1),
+            ignore_index=pad_token,
+            label_smoothing=label_smooth,
+        )
+        per_cb.append(cb_ce)
+    return total, ce, kl, per_cb
 
 
 def train_step_diffusion(
@@ -212,32 +273,44 @@ def train_step_diffusion(
     latent_scale: float,
     sigma_loc: float = -1.4,
     sigma_scale: float = 1.0,
+    min_snr_gamma: float = 5.0,
 ) -> torch.Tensor:
-    """Diffusion training step: encode latents, add noise, predict \u03b5."""
+    """Diffusion training step: encode latents, add noise, predict ε (via EDM precond)."""
     with torch.no_grad():
-        _, _, z = ae.encode(tokens)           # [B, T/2, d]
-        z = z / latent_scale                    # normalise to ~unit var
+        mu, _, _ = ae.encode(tokens)           # [B, T', d] — deterministic latent
+        z = mu / latent_scale                   # normalise to ~unit var
+
+    # Downsample mask to latent resolution
+    B, T, n_q = tokens.shape
+    T_latent = z.size(1)
+    if mask is not None:
+        crop = mask[:, :ae.config.downsample * T_latent]
+        mask_latent = crop.view(B, T_latent, ae.config.downsample).any(dim=-1)
+    else:
+        mask_latent = None
+
     B = z.size(0)
     sigma = lognormal_sigma(B, loc=sigma_loc, scale=sigma_scale,
                             device=z.device)
-    loss = diffusion_loss(dit, z, sigma)
+    loss = diffusion_loss(dit, z, sigma, mask=mask_latent,
+                          min_snr_gamma=min_snr_gamma)
     return loss
 
 
 def calibrate_latent_scale(
     ae: LatentAE, loader, device: torch.device, n_batches: int = 50
 ) -> float:
-    """Run frozen AE over a few batches, return scalar std of z."""
-    z_vals = []
+    """Run frozen AE over a few batches, return scalar std of μ (deterministic latent)."""
+    mu_vals = []
     ae.eval()
     with torch.no_grad():
         for i, (tokens, mask) in enumerate(loader):
             if i >= n_batches:
                 break
-            _, _, z = ae.encode(tokens.to(device))
-            z_vals.append(z.flatten())
-    std = torch.cat(z_vals).std().item()
-    print(f"calibrated latent_scale = {std:.4f}")
+            mu, _, _ = ae.encode(tokens.to(device))
+            mu_vals.append(mu.flatten())
+    std = torch.cat(mu_vals).std().item()
+    print(f"calibrated latent_scale (via μ) = {std:.4f}")
     return std
 
 
@@ -331,7 +404,6 @@ def train(config: TrainConfig) -> None:
     ae_latent_dim = 768
     ae_downsample_val = 2
     if config.mode == "diffusion":
-        from .latent_ae import LatentAE, LatentAEConfig
         import sys as _sys
         torch.serialization.add_safe_globals([TrainConfig])
         setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", TrainConfig)
@@ -345,11 +417,13 @@ def train(config: TrainConfig) -> None:
         ae_d_model = latent_proj_w.size(1)
         ae_latent_dim = latent_unproj_w.size(1)
         ae_downsample_val = config.ae_downsample or 2
+        ae_n_blocks_val = getattr(ae_ckpt.get("config", ae_ckpt), "ae_n_blocks", 2)
         ae_cfg = LatentAEConfig(
             d_model=ae_d_model,
             latent_dim=ae_latent_dim,
             downsample=ae_downsample_val,
             n_codebooks=LM_N_CODEBOOKS,
+            n_blocks=ae_n_blocks_val,
         )
         ae = LatentAE(ae_cfg).to(device)
         ae.load_state_dict(sd)
@@ -362,10 +436,17 @@ def train(config: TrainConfig) -> None:
 
     if config.mode == "diffusion":
         # AE should be loaded first (see "Pre-load AE" block)
-        dit_cfg = DiTConfig(latent_dim=ae_latent_dim)
+        dit_cfg = DiTConfig(
+            latent_dim=ae_latent_dim,
+            d_model=config.dit_d_model,
+            n_heads=config.dit_n_heads,
+            n_kv_heads=config.dit_n_kv_heads,
+            n_layers=config.dit_n_layers,
+            d_ff=config.dit_d_ff,
+        )
         raw_model = DiT(dit_cfg).to(device)
     elif config.mode == "ae":
-        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model)
+        ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model, n_blocks=config.ae_n_blocks)
         raw_model = LatentAE(ae_cfg).to(device)
     elif config.mode == "two_stage":
         coarse_cfg = ModelConfig(n_codebooks=config.coarse_codebooks)
@@ -387,22 +468,25 @@ def train(config: TrainConfig) -> None:
         raw_model = AudioLM(ModelConfig()).to(device)
 
     if config.mode == "diffusion":
-        n_cb = 6  # not used for loss, only for per-codebook logging
+        n_cb = LM_N_CODEBOOKS
     elif config.mode == "ae":
         n_cb = raw_model.n_codebooks
+    elif config.mode == "two_stage":
+        n_cb = raw_model.config.n_codebooks
+        if len(config.codebook_weights) != n_cb:
+            raise ValueError(
+                f"codebook_weights has {len(config.codebook_weights)} values "
+                f"but two-stage model has {n_cb} codebooks; "
+                f"pass --codebook_weights with {n_cb} floats"
+            )
     else:
         n_cb = raw_model.config.n_codebooks
-    if config.mode not in ("ae", "diffusion") and len(config.codebook_weights) != n_cb:
-        raise ValueError(
-            f"codebook_weights has {len(config.codebook_weights)} values "
-            f"but model has {n_cb} codebooks; "
-            f"pass --codebook_weights with {n_cb} floats"
-        )
 
     resume_step = 0
     best_val_loss = float("inf")
+    ckpt = None
     if config.mode == "diffusion":
-        n_cb = 6
+        n_cb = LM_N_CODEBOOKS
     elif config.mode == "ae":
         n_cb = raw_model.n_codebooks
     else:
@@ -450,7 +534,13 @@ def train(config: TrainConfig) -> None:
     if device == "cuda":
         print("torch.compile " + ("enabled" if not config.no_compile else "disabled (--no-compile)"))
 
-    train_ds = AudioCodeDataset(CACHE_DIR, subset="train", val_size=config.val_size)
+    train_ds_kwargs = dict(
+        subset="train", val_size=config.val_size,
+        max_items=getattr(config, "subset_n", 0),
+    )
+    if config.target_length is not None:
+        train_ds_kwargs["target_lengths"] = (config.target_length,)
+    train_ds = AudioCodeDataset(CACHE_DIR, **train_ds_kwargs)
     val_ds = AudioCodeDataset(CACHE_DIR, subset="val", val_size=config.val_size)
     # num_workers>0 is now safe: the dataset no longer holds any GPU/CUDA
     # state — every __getitem__ returns a CPU long tensor read lazily from
@@ -459,14 +549,20 @@ def train(config: TrainConfig) -> None:
     # in parallel with the GPU step. persistent_workers keeps the worker
     # processes (and their open file handles / memmaps) alive across epochs
     # so we don't pay the spawn cost every iteration.
-    loader_kwargs = dict(
+    batch_sampler = UniformLengthBatchSampler(
+        train_ds, config.batch_size, seed=config.seed,
+    )
+    train_loader = DataLoader(
+        train_ds, batch_sampler=batch_sampler,
+        collate_fn=collate_fn, num_workers=0,
+    )
+    val_loader_kwargs = dict(
         batch_size=config.batch_size, collate_fn=collate_fn,
         num_workers=config.num_workers,
         persistent_workers=(config.num_workers > 0),
         prefetch_factor=(config.prefetch_factor if config.num_workers > 0 else None),
     )
-    train_loader = DataLoader(train_ds, shuffle=True, drop_last=True, **loader_kwargs)
-    val_loader = DataLoader(val_ds, shuffle=False, drop_last=False, **loader_kwargs)
+    val_loader = DataLoader(val_ds, shuffle=False, drop_last=False, **val_loader_kwargs)
 
     # Calibrate latent scale for diffusion (needs train_loader)
     if config.mode == "diffusion" and config.latent_scale == 0.0:
@@ -474,18 +570,29 @@ def train(config: TrainConfig) -> None:
     if config.mode == "diffusion":
         print(f"  latent_scale = {config.latent_scale:.4f}")
 
+    peak_lr = config.diff_lr if config.mode == "diffusion" else config.lr
     optimizer = torch.optim.AdamW(
-             raw_model.parameters(), lr=config.lr, weight_decay=config.weight_decay,
+             raw_model.parameters(), lr=peak_lr, weight_decay=config.weight_decay,
              betas=(0.9, 0.95))
+    if config.resume and "optimizer" in ckpt:
+        optimizer.load_state_dict(ckpt["optimizer"])
+        print("restored optimizer state from checkpoint")
 
     ema_model = None
 
 
     if config.use_ema:
         if config.mode == "diffusion":
-            ema_model = DiT(DiTConfig(latent_dim=ae_latent_dim)).to(device)
+            ema_model = DiT(DiTConfig(
+                latent_dim=ae_latent_dim,
+                d_model=config.dit_d_model,
+                n_heads=config.dit_n_heads,
+                n_kv_heads=config.dit_n_kv_heads,
+                n_layers=config.dit_n_layers,
+                d_ff=config.dit_d_ff,
+            )).to(device)
         elif config.mode == "ae":
-            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model)).to(device)
+            ema_model = LatentAE(LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model, n_blocks=config.ae_n_blocks)).to(device)
         elif config.mode == "two_stage":
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
@@ -515,6 +622,7 @@ def train(config: TrainConfig) -> None:
         # forces a CUDA sync that serializes CPU/GPU and is the dominant cost on
         # this small model (overhead-bound regime).
         running_loss = torch.zeros((), device=device, dtype=torch.float32)
+        running_per_cb: list[torch.Tensor] | None = None
         for _ in range(config.grad_accum):
             try:
                 tokens, mask = next(loader_iter)
@@ -535,28 +643,38 @@ def train(config: TrainConfig) -> None:
                         latent_scale=config.latent_scale,
                         sigma_loc=config.diff_sigma_loc,
                         sigma_scale=config.diff_sigma_scale,
+                        min_snr_gamma=config.min_snr_gamma,
                     )
                 elif config.mode == "ae":
                     current_kl_beta = min(config.ae_kl_beta, config.ae_kl_beta * (step / config.ae_kl_warmup_steps))
-                    total_loss, ce_loss, kl_loss = train_step_ae(
+                    total_loss, ce_loss, kl_loss, per_cb = train_step_ae(
                         model, tokens, mask,
                         pad_token=CODEBOOK_SIZE,
                         label_smooth=config.label_smooth,
                         kl_beta=current_kl_beta,
-                        codebook_weights=config.codebook_weights,
+                        codebook_weights=config.ae_codebook_weights,
                     )
                     loss = total_loss
+                    if running_per_cb is None:
+                        running_per_cb = [torch.zeros_like(x) for x in per_cb]
+                    for i, cb_val in enumerate(per_cb):
+                        running_per_cb[i] += cb_val.detach()
                 else:
-                    loss = train_step(model, tokens, mask,
-                                    pad_token=CODEBOOK_SIZE,
-                                    label_smooth=config.label_smooth,
-                                    codebook_weights=config.codebook_weights)
+                    loss, per_cb = train_step(model, tokens, mask,
+                                            pad_token=CODEBOOK_SIZE,
+                                            label_smooth=config.label_smooth,
+                                            codebook_weights=config.codebook_weights)
+                    if running_per_cb is None:
+                        running_per_cb = [torch.zeros_like(x) for x in per_cb]
+                    for i, cb_val in enumerate(per_cb):
+                        running_per_cb[i] += cb_val.detach()
             (loss / config.grad_accum).backward()
             running_loss += loss.detach()
 
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
 
-        lr = get_lr(step, config)
+        peak_lr = config.diff_lr if config.mode == "diffusion" else config.lr
+        lr = get_lr(step, config, peak_lr=peak_lr)
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
@@ -569,6 +687,28 @@ def train(config: TrainConfig) -> None:
                     ema_p.mul_(config.ema_decay).add_(model_p, alpha=1 - config.ema_decay)
 
         avg_loss = (running_loss / config.grad_accum).item()
+
+        if math.isnan(avg_loss) or math.isinf(avg_loss):
+            pbar.write(f"NaN/inf train loss at step {step}. Saving emergency checkpoint...")
+            if config.mode == "diffusion":
+                ckpt_save = {"dit": raw_model.state_dict(),
+                             "ae_config": {"d_model": ae_d_model, "latent_dim": ae_latent_dim, "downsample": ae_downsample_val, "n_blocks": ae_n_blocks_val},
+                             "latent_scale": config.latent_scale,
+                             "step": step, "val_loss": float("inf"), "config": config}
+            elif config.mode == "two_stage":
+                ckpt_save = {"coarse": raw_model.coarse.state_dict(),
+                             "fine": raw_model.fine.state_dict(),
+                             "step": step, "config": config}
+            else:
+                ckpt_save = {"model": raw_model.state_dict(),
+                             "step": step, "config": config}
+            if config.use_ema and ema_model is not None:
+                ckpt_save["ema_model"] = ema_model.state_dict()
+            ckpt_save["optimizer"] = optimizer.state_dict()
+            emergency_path = Path(config.out_dir) / f"lm_emergency_step{step}.pt"
+            torch.save(ckpt_save, emergency_path)
+            pbar.write(f"saved emergency checkpoint: {emergency_path}")
+            break
 
         step += 1
         pbar.update(1)
@@ -590,12 +730,22 @@ def train(config: TrainConfig) -> None:
                         w.writerow(["step", "train_loss", "lr"])
                     w.writerow([step, f"{avg_loss:.4f}", f"{lr:.2e}"])
 
+            if running_per_cb is not None:
+                n_cb = len(running_per_cb)
+                avg_per_cb = [(x / config.grad_accum).item() for x in running_per_cb]
+                cb_log_path = Path(config.out_dir) / "per_codebook_log.csv"
+                cb_is_new = not cb_log_path.exists()
+                with open(cb_log_path, "a", newline="") as f:
+                    w = csv.writer(f)
+                    if cb_is_new:
+                        w.writerow(["step"] + [f"cb{k}" for k in range(n_cb)])
+                    w.writerow([step] + [f"{v:.4f}" for v in avg_per_cb])
+
         if step % config.eval_every == 0:
             eval_model = ema_model if config.use_ema else raw_model
             eval_model.eval()
 
             val_loss_total = 0.0
-            per_cb_total = [0.0] * n_cb
             val_batches = 0
             for val_tokens, val_mask in val_loader:
                 val_tokens = val_tokens.to(device)
@@ -603,12 +753,13 @@ def train(config: TrainConfig) -> None:
                 with torch.no_grad():
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
                         if config.mode == "diffusion":
-                            _, _, z = ae.encode(val_tokens)
-                            z = z / config.latent_scale
+                            mu, _, _ = ae.encode(val_tokens)
+                            z = mu / config.latent_scale
                             vloss = diffusion_loss(
                                 eval_model, z, lognormal_sigma(z.size(0),
                                     loc=config.diff_sigma_loc, scale=config.diff_sigma_scale,
-                                    device=z.device)
+                                    device=z.device),
+                                min_snr_gamma=config.min_snr_gamma,
                             )
                         elif config.mode == "ae":
                             current_kl_beta = min(config.ae_kl_beta, config.ae_kl_beta * (step / config.ae_kl_warmup_steps))
@@ -624,35 +775,24 @@ def train(config: TrainConfig) -> None:
                             vloss = vtotal
                         else:
                             B, T, n_q = val_tokens.shape
-                            bos_frame = torch.full(
-                                (B, 1, n_q), CODEBOOK_SIZE,
-                                dtype=val_tokens.dtype, device=device,
-                            )
-                            input_tokens = torch.cat([bos_frame, val_tokens[:, :-1, :]], dim=1)
-                            logits = eval_model(input_tokens, cond_codes=val_tokens)
-                            targets = val_tokens.masked_fill(
-                                ~val_mask.unsqueeze(-1), CODEBOOK_SIZE
-                            )
-                            vloss = weighted_lm_loss(
-                                logits, targets, weights=list(config.codebook_weights),
+                            val_codes = val_tokens.transpose(1, 2)
+                            flat_inp = build_delay_input(val_codes, CODEBOOK_SIZE)
+                            flat_tgt = build_delay_input(val_codes, CODEBOOK_SIZE)
+                            logits = eval_model(flat_inp[:, :-1])
+                            tgt = flat_tgt[:, 1:]
+                            tgt = tgt.masked_fill(tgt == CODEBOOK_SIZE, CODEBOOK_SIZE)
+                            vloss = F.cross_entropy(
+                                logits.reshape(-1, logits.size(-1)),
+                                tgt.reshape(-1),
                                 ignore_index=CODEBOOK_SIZE,
                                 label_smoothing=config.label_smooth,
                             )
-                        if config.mode != "diffusion":
-                            for k in range(n_cb):
-                                cb_loss = F.cross_entropy(
-                                    logits[:, :, k].reshape(-1, logits.size(-1)),
-                                    targets[:, :, k].reshape(-1),
-                                    ignore_index=CODEBOOK_SIZE,
-                                    label_smoothing=config.label_smooth,
-                                )
-                                per_cb_total[k] += cb_loss.item()
-                val_loss_total += vloss.item()
+                    val_loss_total += vloss.item()
                 val_batches += 1
+                if val_batches >= config.eval_max_batches:
+                    break
             val_loss = val_loss_total / val_batches
-            per_cb_avg = [t / val_batches for t in per_cb_total]
-            cb_str = "  ".join(f"cb{k}={v:.4f}" for k, v in enumerate(per_cb_avg))
-            pbar.write(f"step {step}  val_loss={val_loss:.4f}  {cb_str}")
+            pbar.write(f"step {step}  val_loss={val_loss:.4f}")
 
             if config.log_csv:
                 log_path = Path(config.log_csv)
@@ -663,15 +803,6 @@ def train(config: TrainConfig) -> None:
                     if is_new:
                         w.writerow(["step", "val_loss"])
                     w.writerow([step, f"{val_loss:.4f}"])
-
-                # Per-codebook loss in a separate CSV
-                cb_path = log_path.parent / "per_codebook_log.csv"
-                cb_new = not cb_path.exists()
-                with open(cb_path, "a", newline="") as f:
-                    w = csv.writer(f)
-                    if cb_new:
-                        w.writerow(["step"] + [f"cb{k}" for k in range(len(per_cb_avg))])
-                    w.writerow([step] + [f"{v:.4f}" for v in per_cb_avg])
 
             plot_path = Path(config.out_dir) / "training_plot.png"
             plot_training(csv_path=config.log_csv, output_path=str(plot_path))
@@ -687,22 +818,26 @@ def train(config: TrainConfig) -> None:
                     pbar.write("eval sample generation failed (model may be too early)")
             if config.mode == "diffusion" and config.eval_generate:
                 try:
-                    from .generate import sample_diffusion, decode_audio
+                    from .generate import sample_diffusion, decode_from_z
                     z = sample_diffusion(eval_model, ae, config.latent_scale,
-                                         seconds=config.eval_seconds)
-                    wav = decode_audio(z, ae, device)
+                                         seconds=config.eval_seconds,
+                                         n_steps=config.n_sample_steps,
+                                         sigma_max=config.eval_sigma_max)
+                    wav = decode_from_z(z, ae, seconds=config.eval_seconds, device=device)
                     sample_path = Path(config.out_dir) / "samples" / f"diff_step{step}.wav"
                     save_audio(wav, str(sample_path), sample_rate=SAMPLE_RATE)
                     pbar.write(f"saved diffusion sample: {sample_path}")
                 except Exception as e:
                     pbar.write(f"diffusion sample failed: {e}")
 
-            if val_loss < best_val_loss:
+            if math.isnan(val_loss) or math.isinf(val_loss):
+                pbar.write(f"NaN/inf val_loss at step {step} – skipping best-model save and early-stopping check.")
+            elif val_loss < best_val_loss:
                 best_val_loss = val_loss
                 steps_without_improvement = 0
                 if config.mode == "diffusion":
                     ckpt_save = {"dit": raw_model.state_dict(),
-                                 "ae_config": {"d_model": 1024, "latent_dim": 768, "downsample": 2},
+                                 "ae_config": {"d_model": ae_d_model, "latent_dim": ae_latent_dim, "downsample": ae_downsample_val, "n_blocks": ae_n_blocks_val},
                                  "latent_scale": config.latent_scale,
                                  "step": step, "val_loss": val_loss, "config": config}
                 elif config.mode == "two_stage":
@@ -717,6 +852,7 @@ def train(config: TrainConfig) -> None:
                                  "step": step, "val_loss": val_loss, "config": config}
                 if config.use_ema and ema_model is not None:
                     ckpt_save["ema_model"] = ema_model.state_dict()
+                ckpt_save["optimizer"] = optimizer.state_dict()
                 best_path = Path(config.out_dir) / "lm_best.pt"
                 torch.save(ckpt_save, best_path)
                 pbar.write(f"best model saved (val_loss={val_loss:.4f})")
@@ -732,7 +868,7 @@ def train(config: TrainConfig) -> None:
         if step % config.save_every == 0:
             if config.mode == "diffusion":
                 ckpt_save = {"dit": raw_model.state_dict(),
-                             "ae_config": {"d_model": 1024, "latent_dim": 768, "downsample": 2},
+                             "ae_config": {"d_model": ae_d_model, "latent_dim": ae_latent_dim, "downsample": ae_downsample_val, "n_blocks": ae_n_blocks_val},
                              "latent_scale": config.latent_scale,
                              "step": step, "config": config}
             elif config.mode == "two_stage":
@@ -744,9 +880,10 @@ def train(config: TrainConfig) -> None:
                              "step": step, "config": config}
             if config.use_ema and ema_model is not None:
                 ckpt_save["ema_model"] = ema_model.state_dict()
-            ckpt = Path(config.out_dir) / f"lm_step{step}.pt"
-            torch.save(ckpt_save, ckpt)
-            pbar.write(f"saved {ckpt}")
+            ckpt_save["optimizer"] = optimizer.state_dict()
+            ckpt_path = Path(config.out_dir) / f"lm_step{step}.pt"
+            torch.save(ckpt_save, ckpt_path)
+            pbar.write(f"saved {ckpt_path}")
 
     pbar.close()
 
@@ -767,6 +904,11 @@ def _cli() -> None:
     parser.add_argument("--out_dir", type=str, default="checkpoints")
     parser.add_argument("--resume", type=str, default=None,
                         help="Resume from a checkpoint file")
+    parser.add_argument("--target_length", type=int, default=None,
+                        help="Fix all items to this many frames (e.g. 1050 for 14s). "
+                             "Default: uniform-length batch sampler over (600, 750, 1050).")
+    parser.add_argument("--eval_max_batches", type=int, default=50,
+                        help="Max batches per validation (default 50)")
     parser.add_argument("--num_workers", type=int, default=2,
                         help="DataLoader worker processes (0 = sync in main; default 2)")
     parser.add_argument("--no-compile", action="store_true",
@@ -774,28 +916,58 @@ def _cli() -> None:
     parser.add_argument("--lr_floor", type=float, default=0.01,
                         help="LR floor as fraction of peak (default 0.01)")
     parser.add_argument("--codebook_weights", type=float, nargs="+",
-                        default=[1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                        default=[1.0, 1.0, 1.0, 1.0],
                         help="Per-codebook loss weights (n_codebooks floats)")
     parser.add_argument("--mode", type=str, default="single",
                         choices=["single", "two_stage", "ae", "diffusion"],
                         help="'single'=AudioLM, 'two_stage'=CoarseToFine, 'ae'=LatentAE, 'diffusion'=DiT"
                         "  (requires --ae_checkpoint)")
-    parser.add_argument("--ae_latent_dim", type=int, default=512,
-                        help="Latent AE: latent dimension (default 512)")
-    parser.add_argument("--ae_kl_beta", type=float, default=1e-4,
-                        help="Latent AE: KL loss weight (default 1e-4)")
+    parser.add_argument("--subset_n", type=int, default=0,
+                        help="Use only N songs from the dataset for faster iteration (0 = all)")
+    parser.add_argument("--ae_latent_dim", type=int, default=1024,
+                        help="Latent AE: latent dimension (default 1024)")
+    parser.add_argument("--ae_kl_beta", type=float, default=5e-4,
+                        help="Latent AE: KL loss weight (default 5e-4)")
+    parser.add_argument("--ae_kl_warmup_steps", type=int, default=6000,
+                        help="Linear warmup steps for KL beta (default 6000)")
+    parser.add_argument("--ae_downsample", type=int, default=2,
+                        help="Latent AE temporal compression factor: 2 or 4 (default 2)")
+    parser.add_argument("--ae_d_model", type=int, default=1280,
+                        help="Latent AE hidden dimension (default 1280)")
+    parser.add_argument("--ae_n_blocks", type=int, default=2,
+                        help="Number of ResBlocks per encoder/decoder side (default 2)")
+    parser.add_argument("--ae_codebook_weights", type=float, nargs="+",
+                        default=[1.0, 1.0, 1.0, 1.0],
+                        help="Per-codebook CE weights for AE training (n_codebooks floats)")
     parser.add_argument("--ae_checkpoint", type=str, default=None,
                         help="Frozen AE .pt path (required for --mode diffusion)")
     parser.add_argument("--latent_scale", type=float, default=0.0,
                         help="Latent scale factor (0=auto-calibrate)")
+    parser.add_argument("--diff_lr", type=float, default=1e-4,
+                        help="Learning rate for diffusion mode (default 1e-4)")
     parser.add_argument("--n_sample_steps", type=int, default=30,
                         help="DPM++ 2M sampling steps")
-    parser.add_argument("--ae_kl_warmup_steps", type=int, default=5000,
-                        help="Linear warmup steps for KL beta (default 5000)")
-    parser.add_argument("--ae_downsample", type=int, default=2,
-                        help="Latent AE temporal compression factor: 2 or 4 (default 2)")
-    parser.add_argument("--ae_d_model", type=int, default=1024,
-                        help="Latent AE hidden dimension (default 1024)")
+    parser.add_argument("--eval_sigma_max", type=float, default=2.0,
+                        help="Max noise level for diffusion eval sampling "
+                             "(default 2.0; higher => wind artifacts)")
+    parser.add_argument("--diff_sigma_loc", type=float, default=-1.4,
+                        help="LogNormal mean for training sigma distribution (default -1.4)")
+    parser.add_argument("--diff_sigma_scale", type=float, default=1.0,
+                        help="LogNormal scale for training sigma distribution "
+                             "(default 1.0; widen to 1.5 for better high-sigma coverage)")
+    parser.add_argument("--min_snr_gamma", type=float, default=5.0,
+                        help="Min-SNR clipping threshold (default 5.0; increase to 50-100 "
+                             "for better fine-detail & temporal coherence)")
+    parser.add_argument("--dit_d_model", type=int, default=1024,
+                        help="DiT transformer width (default 1024)")
+    parser.add_argument("--dit_n_heads", type=int, default=16,
+                        help="DiT attention heads (default 16)")
+    parser.add_argument("--dit_n_kv_heads", type=int, default=8,
+                        help="DiT KV heads for GQA (default 8; must divide n_heads)")
+    parser.add_argument("--dit_n_layers", type=int, default=12,
+                        help="DiT transformer depth (default 12)")
+    parser.add_argument("--dit_d_ff", type=int, default=4096,
+                        help="DiT FFN hidden dim (default 4096; SwiGLU hidden = 2/3 of this)")
     parser.add_argument("--coarse_codebooks", type=int, default=2,
                         help="Number of coarse codebooks (two-stage mode, default 2)")
     parser.add_argument("--fine_codebooks", type=int, default=4,
@@ -821,9 +993,24 @@ def _cli() -> None:
         ae_kl_warmup_steps=args.ae_kl_warmup_steps,
         ae_downsample=args.ae_downsample,
         ae_d_model=args.ae_d_model,
+        ae_n_blocks=args.ae_n_blocks,
+        ae_codebook_weights=tuple(args.ae_codebook_weights),
         ae_checkpoint=args.ae_checkpoint,
         latent_scale=args.latent_scale,
+        diff_lr=args.diff_lr,
         n_sample_steps=args.n_sample_steps,
+        eval_sigma_max=args.eval_sigma_max,
+        diff_sigma_loc=args.diff_sigma_loc,
+        diff_sigma_scale=args.diff_sigma_scale,
+        min_snr_gamma=args.min_snr_gamma,
+        dit_d_model=args.dit_d_model,
+        dit_n_heads=args.dit_n_heads,
+        dit_n_kv_heads=args.dit_n_kv_heads,
+        dit_n_layers=args.dit_n_layers,
+        dit_d_ff=args.dit_d_ff,
+        subset_n=args.subset_n,
+        target_length=args.target_length,
+        eval_max_batches=args.eval_max_batches,
     )
     train(config)
 

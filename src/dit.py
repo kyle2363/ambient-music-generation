@@ -22,11 +22,11 @@ from .model import RMSNorm, RotaryEmbedding, FeedForward
 @dataclass
 class DiTConfig:
     latent_dim: int = 512          # AE latent dimension (auto-detected from checkpoint)
-    d_model: int = 768             # transformer width
-    n_heads: int = 12
-    n_kv_heads: int = 4            # GQA ratio = 3:1
-    n_layers: int = 8
-    d_ff: int = 3072               # SwiGLU hidden = int(2/3 * 3072) = 2048
+    d_model: int = 1024            # transformer width (matches typical AE latent_dim)
+    n_heads: int = 16
+    n_kv_heads: int = 8            # GQA ratio = 2:1 (divides n_heads evenly)
+    n_layers: int = 12
+    d_ff: int = 4096               # SwiGLU hidden = int(2/3 * 4096) = 2730
     dropout: float = 0.05
     max_seq_len: int = 8192
     rope_theta: float = 10000.0
@@ -153,6 +153,12 @@ class DiTBlock(nn.Module):
         mod = self.adaLN(c)                                     # [B, 6*d]
         scale1, shift1, gate1, scale2, shift2, gate2 = \
             mod.chunk(6, dim=-1)                                # each [B, d]
+        scale1 = scale1.clamp(-10, 10)
+        shift1 = shift1.clamp(-10, 10)
+        gate1  = gate1.clamp(-10, 10)
+        scale2 = scale2.clamp(-10, 10)
+        shift2 = shift2.clamp(-10, 10)
+        gate2  = gate2.clamp(-10, 10)
 
         # Attention path with AdaLN
         h = self.norm1(x) * (1 + scale1.unsqueeze(1)) + shift1.unsqueeze(1)

@@ -17,10 +17,11 @@ def _tiny_config() -> ModelConfig:
         n_codebooks=4,
         d_model=64,
         n_heads=4,
+        n_kv_heads=4,
         n_layers=2,
         d_ff=256,
         dropout=0.0,
-        max_seq_len=256,
+        max_seq_len=512,
     )
 
 
@@ -31,49 +32,20 @@ def _synthetic_flat(seq_len: int = 96, n_q: int = 4, seed: int = 42) -> torch.Te
 
 
 def test_overfit_loss_decreases():
-    """Loss on a single synthetic sequence should drop substantially."""
+    """Loss on a single synthetic sequence should drop substantially
+    via delay-pattern overfit_train."""
     device = "cpu"
     seq_len = 96
     n_q = 4
     flat = _synthetic_flat(seq_len, n_q)
     model = AudioLM(_tiny_config()).to(device)
 
-    tokens = flat.unsqueeze(0).to(device)         # [1, T, n_q]
-    pad_token = CODEBOOK_SIZE
-    bos_frame = torch.full((1, 1, n_q), pad_token,
-                           dtype=tokens.dtype, device=device)
+    history = overfit_train(model, flat, lr=1e-3, max_steps=1500,
+                            target_loss=0.001, log_interval=500, device=device)
 
-    # Baseline loss from random init
-    model.eval()
-    with torch.no_grad():
-        inp = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
-        logits_init = model(inp, cond_codes=tokens)
-        loss_init = F.cross_entropy(
-            logits_init.reshape(-1, logits_init.size(-1)),
-            tokens.reshape(-1),
-            ignore_index=pad_token,
-            label_smoothing=0.0,
-        ).item()
-
-    # Train
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.0)
-    model.train()
-    for step in range(1500):
-        inp = torch.cat([bos_frame, tokens[:, :-1, :]], dim=1)
-        logits = model(inp, cond_codes=tokens)
-        loss = F.cross_entropy(
-            logits.reshape(-1, logits.size(-1)),
-            tokens.reshape(-1),
-            ignore_index=pad_token,
-            label_smoothing=0.0,
-        )
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
-
-    final_loss = loss.item()
-    assert final_loss < loss_init * 0.1, (
-        f"loss barely decreased: {loss_init:.2f} -> {final_loss:.3f}"
+    final_loss = history[-1]
+    assert final_loss < 0.1, (
+        f"loss barely decreased: final={final_loss:.3f}"
     )
 
 
@@ -163,6 +135,9 @@ def test_overfit_imports():
     """Sanity: bench.overfit module imports cleanly."""
     import bench.overfit
     assert hasattr(bench.overfit, "run_overfit")
+    assert hasattr(bench.overfit, "run_overfit_multi")
     assert hasattr(bench.overfit, "overfit_train")
+    assert hasattr(bench.overfit, "overfit_train_multi")
     assert hasattr(bench.overfit, "primed_greedy_generate")
     assert hasattr(bench.overfit, "load_single_flat")
+    assert hasattr(bench.overfit, "load_n_clips")
