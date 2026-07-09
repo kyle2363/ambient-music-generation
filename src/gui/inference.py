@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -25,6 +26,48 @@ _model_cache: dict[str, ModelT] = {}
 _ae_cache: dict[str, LatentAE] = {}
 
 CHECKPOINT_DIR = Path(__file__).resolve().parent.parent.parent / "checkpoints"
+ARTIST_MAP_PATH = CHECKPOINT_DIR.parent / "data" / "encoded_cache" / "artist_map.json"
+
+
+def get_artist_list() -> list[str]:
+    """Return sorted list of artist names from artist_map.json, or empty list."""
+    p = ARTIST_MAP_PATH
+    if not p.exists():
+        p = Path("data/encoded_cache/artist_map.json")
+    if not p.exists():
+        return []
+    try:
+        with open(p) as fh:
+            stem_to_artist = json.load(fh)
+        names = sorted({"__unknown__"} | set(stem_to_artist.values()))
+        return names
+    except Exception:
+        return []
+
+
+def resolve_artist_name(name: str | None) -> int | None:
+    """Convert artist name to artist ID (same scheme as AudioCodeDataset), or None."""
+    if name is None or name == "__unknown__":
+        return None
+    p = ARTIST_MAP_PATH
+    if not p.exists():
+        p = Path("data/encoded_cache/artist_map.json")
+    if not p.exists():
+        return None
+    try:
+        with open(p) as fh:
+            stem_to_artist = json.load(fh)
+        names = sorted({"__unknown__"} | set(stem_to_artist.values()))
+        name_to_id = {n: i for i, n in enumerate(names)}
+        artist_id = name_to_id.get(name)
+        if artist_id is None:
+            lc = {k.lower(): v for k, v in name_to_id.items()}
+            artist_id = lc.get(name.lower())
+        if artist_id is not None and artist_id > 0:
+            return artist_id
+        return None
+    except Exception:
+        return None
 
 
 def get_available_checkpoints(directory: str | Path | None = None) -> list[str]:
@@ -202,9 +245,11 @@ def load_checkpoint(path: str | Path, device: str = "cpu",
             model.fine.load_state_dict(ckpt["fine"])
     else:
         # --- Single-stage AR checkpoint ---
-        model = AudioLM(ModelConfig()).to(device)
         state_dict = ckpt["ema_model"] if (use_ema and "ema_model" in ckpt) else ckpt["model"]
-        model.load_state_dict(_strip_orig_mod(state_dict))
+        state_dict = _strip_orig_mod(state_dict)
+        na = state_dict.get("artist_emb.weight", torch.zeros(1)).shape[0]
+        model = AudioLM(ModelConfig(num_artists=na)).to(device)
+        model.load_state_dict(state_dict, strict=False)
 
     model.eval()
     if not use_ema:
@@ -222,6 +267,8 @@ def run_generate(
     device: str = "cpu",
     rep_penalty: float = 1.0,
     n_decode_codebooks: int | None = None,
+    artist_id: int | None = None,
+    guidance_scale: float = 1.0,
 ) -> np.ndarray:
     n_q = model.config.n_codebooks
     n_frames = int(seconds * FRAME_RATE)
@@ -245,6 +292,8 @@ def run_generate(
         device=device,
         rep_penalty=rep_penalty,
         n_decode_codebooks=n_decode_codebooks,
+        artist_id=artist_id,
+        guidance_scale=guidance_scale,
     )
     wav = wav.squeeze(0).cpu().numpy().astype(np.float32)
     return wav

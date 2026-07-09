@@ -92,35 +92,74 @@ def _sample_delay(
     device: str,
     use_cache: bool,
     rep_penalty: float = 1.0,
+    artist_id: int | None = None,
+    guidance_scale: float = 1.0,
 ) -> torch.Tensor:
     """Sample a flat token stream and convert back to parallel codes.
+
+    Supports CFG: if *artist_id* is not None and *guidance_scale* > 1,
+    runs two forward passes (conditional + null) and combines logits.
 
     Returns: [n_q, n_frames] — parallel codes ready for DAC decode.
     """
     T_delayed = n_frames + n_q - 1
     total_tokens = T_delayed * n_q
 
-    # Initial BOS context: n_q pad tokens (one per codebook slot)
+    use_cfg = artist_id is not None and guidance_scale > 1.0
+
+    # Initial BOS context: n_q pad tokens (one per codebook slot).
+    # Position 0 will become cb0's first frame — replace it with a
+    # deterministic valid DAC code so the decoded first frame isn't an
+    # out-of-range clamp (CODEBOOK_SIZE → 1023 via the final clamp).
     bos = torch.full((1, n_q), CODEBOOK_SIZE, dtype=torch.long, device=device)
+    bos[..., 0] = CODEBOOK_SIZE // 2
 
     if use_cache:
-        h, past_kvs = model.body_forward(bos, past_kvs=[])
+        null_artist = torch.zeros(1, dtype=torch.long, device=device)
+        real_artist = torch.tensor([artist_id], dtype=torch.long, device=device) if use_cfg else None
+
+        if use_cfg:
+            h_u, kvs_u = model.body_forward(bos, past_kvs=[], artist_ids=null_artist)
+            h_c, kvs_c = model.body_forward(bos, past_kvs=[], artist_ids=real_artist)
+        else:
+            h_c, kvs_c = model.body_forward(bos, past_kvs=[], artist_ids=real_artist)
+
         generated: list[torch.Tensor] = []
 
         for pos in range(n_q, total_tokens):
-            logits = model.lm_head(h[:, -1:])  # [1, 1, vocab]
+            if use_cfg:
+                logits_u = model.lm_head(h_u[:, -1:])
+                logits_c = model.lm_head(h_c[:, -1:])
+                logits = logits_u + guidance_scale * (logits_c - logits_u)
+            else:
+                logits = model.lm_head(h_c[:, -1:])
+
             token = _sample_logits(logits[:, 0], temperature, top_k, top_p, rep_penalty=rep_penalty)
             generated.append(token)
 
             if pos < total_tokens - 1:
-                h, past_kvs = model.body_forward(token, past_kvs=past_kvs)
+                if use_cfg:
+                    h_u, kvs_u = model.body_forward(token, past_kvs=kvs_u, artist_ids=null_artist)
+                    h_c, kvs_c = model.body_forward(token, past_kvs=kvs_c, artist_ids=real_artist)
+                else:
+                    h_c, kvs_c = model.body_forward(token, past_kvs=kvs_c, artist_ids=real_artist)
 
         flat = torch.cat([bos, torch.cat(generated, dim=1)], dim=1)
     else:
         ctx = bos
+        null_artist = torch.zeros(1, dtype=torch.long, device=device)
+        real_artist = torch.tensor([artist_id], dtype=torch.long, device=device) if use_cfg else None
+
         for pos in range(n_q, total_tokens):
-            h = model.body_forward(ctx)
-            logits = model.lm_head(h[:, -1:])
+            if use_cfg:
+                h_u = model.body_forward(ctx, artist_ids=null_artist)
+                h_c = model.body_forward(ctx, artist_ids=real_artist)
+                logits_uncond = model.lm_head(h_u[:, -1:])
+                logits_cond = model.lm_head(h_c[:, -1:])
+                logits = logits_uncond + guidance_scale * (logits_cond - logits_uncond)
+            else:
+                h = model.body_forward(ctx, artist_ids=real_artist)
+                logits = model.lm_head(h[:, -1:])
             token = _sample_logits(logits[:, 0], temperature, top_k, top_p, rep_penalty=rep_penalty)
             ctx = torch.cat([ctx, token], dim=1)
         flat = ctx
@@ -311,11 +350,15 @@ def sample(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     use_cache: bool = True,
     rep_penalty: float = 1.0,
+    artist_id: int | None = None,
+    guidance_scale: float = 1.0,
 ) -> torch.Tensor:
     """Generate ``n_frames`` frames.
 
     Uses delay-pattern sampling for the new AudioLM; falls back to legacy
     two-stage or parallel-head sampling for old checkpoints.
+    If *artist_id* is given and *guidance_scale* > 1, applies CFG.
+
     Returns ``[n_q, n_frames]`` long tensor.
     """
     if isinstance(model, CoarseToFineAudioLM):
@@ -325,7 +368,8 @@ def sample(
         )
     if isinstance(model, AudioLM) and hasattr(model, 'delay_emb'):
         return _sample_delay(
-            model, n_frames, n_q, temperature, top_k, top_p, device, use_cache, rep_penalty,
+            model, n_frames, n_q, temperature, top_k, top_p, device, use_cache,
+            rep_penalty, artist_id=artist_id, guidance_scale=guidance_scale,
         )
     return _sample_single_legacy(
         model, n_frames, n_q, temperature, top_k, top_p, device, use_cache, rep_penalty,
@@ -346,12 +390,15 @@ def generate_audio(
     use_cache: bool = True,
     rep_penalty: float = 1.0,
     n_decode_codebooks: int | None = None,
+    artist_id: int | None = None,
+    guidance_scale: float = 1.0,
 ) -> torch.Tensor:
     n_frames = int(seconds * FRAME_RATE)
     codes = sample(
         model, n_frames, n_q=n_q, temperature=temperature,
         top_k=top_k, top_p=top_p, device=device, use_cache=use_cache,
         rep_penalty=rep_penalty,
+        artist_id=artist_id, guidance_scale=guidance_scale,
     )  # [n_q, n_frames]
     codes = codes.unsqueeze(0)    # [1, n_q, n_frames]
     if n_decode_codebooks is not None:
@@ -431,6 +478,11 @@ def _cli() -> None:
     parser.add_argument("--no_ema", action="store_true",
                         help="Disable EMA weights (default: use EMA if available)")
     parser.add_argument("--n_decode_codebooks", type=int, default=None)
+    # Artist conditioning / CFG
+    parser.add_argument("--artist", type=str, default=None,
+                        help="Artist name for conditioning (requires artist_map.json)")
+    parser.add_argument("--guidance_scale", type=float, default=1.0,
+                        help="CFG guidance scale (>1 enables CFG, requires --artist)")
     # Diffusion-specific args
     parser.add_argument("--ae_checkpoint", type=str, default=None)
     parser.add_argument("--n_steps", type=int, default=30)
@@ -555,14 +607,42 @@ def _cli() -> None:
             model_sd = {k.replace("_orig_mod.", "", 1): v for k, v in model_sd.items()}
         # Detect checkpoint type: delay-pattern vs parallel-head
         if "delay_emb.weight" in model_sd:
-            model = AudioLM(ModelConfig()).to(args.device)
+            # Infer num_artists from checkpoint if possible
+            na = 1
+            if "artist_emb.weight" in model_sd:
+                na = model_sd["artist_emb.weight"].shape[0]
+            model = AudioLM(ModelConfig(num_artists=na)).to(args.device)
         else:
             n_cb = max(int(k.split(".")[1]) for k in model_sd
                        if k.startswith("token_emb.")) + 1
             cfg = ModelConfig(n_codebooks=n_cb)
             model = _LegacyParallelAudioLM(cfg).to(args.device)
-        model.load_state_dict(model_sd)
+        model.load_state_dict(model_sd, strict=False)
         model.eval()
+
+    # Resolve artist name → ID for CFG (same ID scheme as AudioCodeDataset)
+    artist_id = None
+    if args.artist is not None:
+        _map_path = (Path(args.checkpoint).parent.parent / "data" / "encoded_cache" / "artist_map.json")
+        if not _map_path.exists():
+            _map_path = Path("data/encoded_cache/artist_map.json")
+        if _map_path.exists():
+            import json as _json
+            with open(_map_path) as _fh:
+                _am = _json.load(_fh)
+            _all_names = sorted({"__unknown__"} | set(_am.values()))
+            _name_to_id = {n: i for i, n in enumerate(_all_names)}
+            artist_id = _name_to_id.get(args.artist)
+            if artist_id is None:
+                _lc = {k.lower(): v for k, v in _name_to_id.items()}
+                artist_id = _lc.get(args.artist.lower())
+            if artist_id is not None and artist_id > 0:
+                print(f"artist '{args.artist}' → id {artist_id}")
+            elif artist_id == 0:
+                print(f"artist '{args.artist}' matched unknown, using unconditional")
+                artist_id = None
+        if args.guidance_scale > 1 and artist_id is None and args.artist is not None:
+            print(f"WARNING: artist '{args.artist}' not found in artist_map.json; falling back to unconditional generation")
 
     if args.seed is not None:
         torch.manual_seed(args.seed)
@@ -572,7 +652,9 @@ def _cli() -> None:
                          temperature=args.temperature, top_k=args.top_k,
                          top_p=args.top_p, device=args.device,
                          rep_penalty=args.repetition_penalty,
-                         n_decode_codebooks=args.n_decode_codebooks)
+                         n_decode_codebooks=args.n_decode_codebooks,
+                         artist_id=artist_id,
+                         guidance_scale=args.guidance_scale)
     save_audio(wav, args.out, sample_rate=24000)
     print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
 

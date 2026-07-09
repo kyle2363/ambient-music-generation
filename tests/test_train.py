@@ -37,7 +37,7 @@ def _make_fake_cache(cache_dir: Path, n_songs: int = 3) -> None:
 
 def test_train_smoke(monkeypatch, tmp_path):
     tiny_cfg = ModelConfig(d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256, max_seq_len=2048)
-    monkeypatch.setattr("src.train.ModelConfig", lambda: tiny_cfg)
+    monkeypatch.setattr("src.train.ModelConfig", lambda **kw: tiny_cfg)
 
     cache_dir = tmp_path / "data" / "encoded_cache"
     _make_fake_cache(cache_dir, n_songs=3)
@@ -71,7 +71,7 @@ def test_train_smoke(monkeypatch, tmp_path):
 
 def test_resume_from_checkpoint(monkeypatch, tmp_path):
     tiny_cfg = ModelConfig(d_model=64, n_heads=4, n_kv_heads=4, n_layers=2, d_ff=256, max_seq_len=2048)
-    monkeypatch.setattr("src.train.ModelConfig", lambda: tiny_cfg)
+    monkeypatch.setattr("src.train.ModelConfig", lambda **kw: tiny_cfg)
 
     cache_dir = tmp_path / "cache"
     _make_fake_cache(cache_dir, n_songs=3)

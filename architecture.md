@@ -1,29 +1,30 @@
 # Mini Audio Generation Model — Architecture
 
-> Stage A (frozen DAC tokenizer) + Stage B (parallel-codebook-head Transformer LM).
+> Stage A (frozen DAC tokenizer) + Stage B (delay-pattern single-token Transformer LM).
 > Sized for a single consumer GPU (RTX 5080 16 GB / CUDA 12.6).
 
 ---
 
 ## 1. Executive Summary
 
-This is a faithful miniature reproduction of **Meta's MusicGen-style** unconditional music generation pipeline:
+This is a faithful miniature reproduction of **Meta's MusicGen-style** music generation pipeline, extended with **artist-name conditioning** and **classifier-free guidance (CFG)**:
 
 | Stage | Component | Trainable? | What it does |
-|---|---|---|---|
-| **A** | DAC 24 kHz mono codec | Frozen | Compresses PCM → discrete integer codes via Residual Vector Quantization (RVQ), n_q=6 |
-| **B** | GPT‑style Transformer decoder | Trained | Predicts all `n_q` codebooks at each frame simultaneously via parallel LM heads |
+|---|---|---|---|---|
+| **A** | DAC 24 kHz mono codec | Frozen | Compresses PCM → discrete integer codes via Residual Vector Quantization (RVQ), n_q=4 |
+| **B** | GPT‑style Transformer decoder | Trained | Predicts all `n_q` codebooks via delay-pattern flat token stream (MusicGen-style) with single LM head |
 | **C** | Latent Autoencoder (LatentAE) | Trained | Maps discrete codes through a continuous latent space with 2× temporal compression |
 | **D** | Diffusion Transformer (DiT) | Trained | Denoises in the latent space via EDM-style diffusion (requires frozen Stage C) |
 | — | DAC decoder | Frozen | Turns predicted codes back into a waveform |
 
-Architecture: **~151M params** (12 layers, d_model=1024, 16 heads, GQA 8 kv-heads, SwiGLU, RMSNorm, untied lm_head), bf16 + `torch.compile`.
+Architecture: **~42.5M params** (10 layers, d_model=576, 12 heads, GQA 4 kv-heads, SwiGLU, RMSNorm, untied lm_head), bf16 + `torch.compile`.
 
-Improvement over MusicGen's original design: we use **parallel codebook heads** (instead of delay-pattern flattening), keeping sequence length equal to frame count. We also use **DAC** (MIT-licensed, higher fidelity) instead of EnCodec.
+Follows MusicGen's design: **delay-pattern flattening** with a single causal Transformer head,
+plus per-codebook-slot embeddings (`delay_emb`). Uses **DAC** (MIT-licensed, higher fidelity) instead of EnCodec.
 
 Four training modes are supported:
-- **`single`** — Standard AR with parallel codebook heads (Stage B only)
-- **`two_stage`** — Coarse→fine AR: Stage 1 predicts coarse codebooks, Stage 2 predicts fine codebooks conditioned on coarse hidden states
+- **`single`** — Standard AR with delay-pattern single-token LM (Stage B, primary path)
+- **`two_stage`** — Legacy coarse→fine AR (parallel-head, kept for backward compat)
 - **`ae`** — Latent autoencoder training (Stage C)
 - **`diffusion`** — DiT training in latent space (Stage D, requires frozen Stage C)
 
@@ -41,7 +42,7 @@ Audio generation models do **not** generate waveforms directly. A waveform at 24
 ```
 
 1. **Stage A — Tokenizer (frozen).** A neural codec compresses raw PCM into a short sequence of *discrete integer codes* via RVQ. This is the "audio alphabet" the LM will learn.
-2. **Stage B — Language model (what we train).** A Transformer decoder predicts all `n_q` codebooks at each frame simultaneously using separate LM heads.
+2. **Stage B — Language model (what we train).** A Transformer decoder predicts codes via the delay pattern — a flat token stream where codebook-k tokens are shifted by k positions, and a single LM head predicts the next token.
 3. **Decode.** Frozen DAC decoder turns predicted codes back into audio.
 
 Alternative backends (selected via `--mode`):
@@ -61,29 +62,31 @@ Alternative backends (selected via `--mode`):
 ┌──────────┐   load_audio()    ┌─────────────┐   encode()      ┌─────────────────────┐
 │  .wav    │ ────────────────► │ waveform     │ ──────────────► │ codes               │
 │  .mp3    │  24 kHz mono      │ [1, T] f32   │   DAC enc       │ [1, n_q, T_frames]  │
-│  .flac   │   T = 240k        │              │   n_q=6         │ dtype=long          │
+│  .flac   │   T = 240k        │              │   n_q=4         │ dtype=long          │
 └──────────┘                    └─────────────┘                  └──────────┬──────────┘
                                                                            │
-                                                                           ▼
-                                                              ┌─────────────────────┐
-                                                              │ reshape [T, n_q]    │
-                                                              │ (transposed + squeezed)
-                                                              └──────────┬──────────┘
-                                                                         │
-                                                                         ▼        STAGE B (trained)
+                                                                           ▼        STAGE B (trained)
+                                                              ┌──────────────────────────────────────┐
+                                                              │ build_delay_input                    │
+                                                              │ codes [B, n_q, T] → flat [B, T_flat] │
+                                                              └──────────────────┬───────────────────┘
+                                                                                 │
+                                                                                 ▼
                                                               ┌──────────────────────────────────────┐
                                                               │ Transformer LM                        │
-│ AudioLM (12 layers)                   │
-│ d_model=1024, 16 heads, GQA 8 kv-heads│
-                                                              │ Input:  [B, T, n_q]                   │
-                                                              │ Output: [B, T, n_q, vocab_size]       │
+                                                              │ AudioLM (10 layers)                   │
+                                                              │ d_model=576, 12 heads, GQA 4 kv-heads│
+                                                              │ single lm_head, per-slot delay_emb   │
+                                                              │ Input:  [B, T_flat]                  │
+                                                              │ Output: [B, T_flat, vocab_size]      │
                                                               └──────────────┬───────────────────────┘
                                                                              │
                                                                              ▼
-                                                              ┌─────────────────────┐
-                                                              │ argmax / sample     │
-                                                              │ → codes [n_q, T]    │
-                                                              └──────────┬──────────┘
+                                                              ┌─────────────────────────────┐
+                                                              │ argmax / sample → flat      │
+                                                              │ flat_to_codes [B, n_q, T]   │
+                                                              │ → codes [n_q, T]            │
+                                                              └──────────┬──────────────────┘
                                                                          │
                                                                          ▼
                                                               ┌─────────────────────┐
@@ -93,14 +96,14 @@ Alternative backends (selected via `--mode`):
                                                               └─────────────────────┘
 ```
 
-### Tensor shapes (10-second clip, n_q=6)
+### Tensor shapes (10-second clip, n_q=4)
 
 | Step | Shape | dtype | Notes |
 |---|---|---|---|
 | Raw waveform | `[1, 240000]` | float32 | 10 s × 24 kHz |
-| DAC codes | `[1, 6, 750]` | long | `T_frames = ceil(10 * 75) = 750` |
-| LM input | `[B, T, 6]` | long | Reshaped codes, no flattening |
-| LM logits | `[B, 750, 6, 1025]` | bf16/float32 | Per-frame, per-codebook scores |
+| DAC codes | `[1, 4, 750]` | long | `T_frames = ceil(10 * 75) = 750` |
+| Flat LM input | `[B, T_flat]` where `T_flat = (750 + 4 - 1) × 4 = 3012` | long | Delay-pattern interleaved, BOS/PAD prepended |
+| LM logits | `[B, 3012, 1025]` | bf16/float32 | Per-position scores (single head) |
 | Decoded waveform | `[1, 240000]` | float32 | DAC decoder output |
 
 ---
@@ -119,7 +122,7 @@ Alternative backends (selected via `--mode`):
 | Frame stride | 320 samples |
 | **Frame rate** | **75 Hz** (24 000 ÷ 320) |
 | Codebook entries | 1 024 per codebook (vocab id ∈ [0, 1023]) |
-| **Quantizers (LM mode)** | **6** (`LM_N_CODEBOOKS = 6`) |
+| **Quantizers (LM mode)** | **4** (`LM_N_CODEBOOKS = 4`) |
 | BOS / PAD token id | 1024 (same as `CODEBOOK_SIZE`) |
 
 ### 4.2 Residual Vector Quantization (RVQ)
@@ -134,23 +137,23 @@ code[1] = argmin_c ||(z - C0[c0]) - C1[c]|| ← refine residual
 
 - Codebook 0 carries the most perceptual energy (rough shape).
 - Higher codebooks refine finer detail (timbre, transients).
-- 6 codebooks gives ~5.25 kbps (vs 384 kbps raw PCM → ~73× compression).
+- 4 codebooks gives ~3.5 kbps (vs 384 kbps raw PCM → ~109× compression).
 
 ### 4.3 Compression Ratio
 
 | Metric | Value |
 |---|---|
 | Raw PCM (16-bit mono 24 kHz) | 384 kbps |
-| LM code rate (n_q=6 @ 75 Hz) | ~5.25 kbps |
-| **Compression ratio** | **~73× vs waveform** |
-| Token reduction | 240 000 samples → 6 × 750 = 4 500 codes for the LM |
+| LM code rate (n_q=4 @ 75 Hz) | ~3.5 kbps |
+| **Compression ratio** | **~109× vs waveform** |
+| Token reduction | 240 000 samples → 4 × 750 = 3 000 codes; flat stream = (750+4-1)×4 = 3 012 tokens |
 
 ### 4.4 API Surface
 
 | Function | Signature | Purpose |
 |---|---|---|
 | `load_audio` | `(path, sr=24000, mono=True) → (Tensor[1,T], int)` | Load any format, resample, normalize |
-| `encode_audio` | `(wav, sr, device, n_quantizers=6) → Tensor[1, n_q, T_frames]` | DAC encode via `_get_model()` |
+| `encode_audio` | `(wav, sr, device, n_quantizers=4) → Tensor[1, n_q, T_frames]` | DAC encode via `_get_model()` |
 | `decode_audio` | `(codes, sr=24000, device) → Tensor[1, T]` | DAC decode via `model.quantizer.from_codes` |
 | `save_audio` | `(wav, path, sr=24000)` | Write float32 PCM to `.wav` via `soundfile` |
 | `_get_model` | `(device) → nn.Module` | Lazy-load + cache one DAC model per device |
@@ -171,152 +174,231 @@ DAC **code and pretrained weights are MIT licensed** — suitable for research, 
 @dataclass
 class ModelConfig:
     vocab_size:   int = 1025    # 1024 codes + 1 BOS/PAD token
-    n_codebooks:  int = 6       # LM_N_CODEBOOKS
-    d_model:      int = 1024
-    n_heads:      int = 16      # head_dim = 64
-    n_kv_heads:   int = 8       # GQA — 2:1 KV-head:head ratio
-    n_layers:     int = 12
-    d_ff:         int = 4096    # SwiGLU hidden = int(2/3 × 4096) ≈ 2730
+    n_codebooks:  int = 4       # LM_N_CODEBOOKS
+    d_model:      int = 576
+    n_heads:      int = 12      # head_dim = 48
+    n_kv_heads:   int = 4       # GQA — 3:1 KV-head:head ratio
+    n_layers:     int = 10
+    d_ff:         int = 2816    # SwiGLU hidden = int(2/3 × 2816) ≈ 1878
     dropout:      float = 0.05
-    max_seq_len:  int = 8192    # ~10 s (750 frames) + generous margin
+    max_seq_len:  int = 8192    # ~109 s at 75 fps
     rope_theta:   float = 10000.0
     tie_weights:  bool = False  # lm_head NOT tied to token embedding
+    num_artists:  int = 1       # artist-name conditioning embedding size
 ```
 
 ### 5.2 Parameter Count
 
 | Component | Shape | Params (approx) |
 |---|---|---|
-| Token embedding | `[1025, 1024]` × n_q=6 | 6 297 600 |
-| Q projection (×12 layers) | `[1024, 1024]` × 12 | 12 582 912 |
-| KV projection (×12 layers) | `[1024, 2×8×64]=[1024,1024]` × 12 | 12 582 912 |
-| Output projection (×12) | `[1024, 1024]` × 12 | 12 582 912 |
-| SwiGLU w1 (×12 layers) | `[1024, 2730]` × 12 | 33 546 240 |
-| SwiGLU w3 (×12 layers) | `[1024, 2730]` × 12 | 33 546 240 |
-| SwiGLU w2 (×12 layers) | `[2730, 1024]` × 12 | 33 546 240 |
-| RMSNorm (×25 = 24 block + 1 final) | `[1024]` × 25 | 25 600 |
-| lm_head × n_q (untied) | `[1024, 1025]` × 6 | 6 297 600 |
+| Token embedding | `[1025, 576]` | 590 400 |
+| Delay embedding (`delay_emb`) | `[4, 576]` | 2 304 |
+| Artist embedding (`artist_emb`) | `[274, 576]` | 157 824 |
+| Q projection (×10 layers) | `[576, 576]` × 10 | 3 317 760 |
+| KV projection (×10 layers) | `[576, 2×4×48]=[576,384]` × 10 | 2 211 840 |
+| Output projection (×10) | `[576, 576]` × 10 | 3 317 760 |
+| SwiGLU w1 (×10 layers) | `[576, 1878]` × 10 | 10 817 280 |
+| SwiGLU w3 (×10 layers) | `[576, 1878]` × 10 | 10 817 280 |
+| SwiGLU w2 (×10 layers) | `[1878, 576]` × 10 | 10 817 280 |
+| RMSNorm (×21 = 20 block + 1 final) | `[576]` × 21 | 12 096 |
+| lm_head (untied) | `[576, 1025]` | 590 400 |
 | Dropout | — | 0 |
-| **Total** | | **~151M** |
+| **Total** | | **~42.7M** |
 
-### 5.3 Component Breakdown
+### 5.3 Delay-Pattern Codebook Interleaving
+
+Unlike parallel-codebook heads (which predict all `n_q` codebooks per frame simultaneously),
+the delay pattern serializes codebooks into a flat token stream, where each position belongs
+to exactly one codebook slot. This lets a single causal LM head approximate the full joint
+distribution over codebooks without approximation error from parallel heads.
+
+Given parallel codes `[n_q, T]`, the delay pattern shifts codebook `k` right by `k` positions:
+
+```
+T=0     T=1     T=2     T=3     T=4     T=5
+cb0:  a0      a1      a2      a3      —       —
+cb1:  —       b0      b1      b2      b3      —
+cb2:  —       —       c0      c1      c2      c3
+```
+
+The matrix is read column-by-column to form a flat sequence:
+`[a0, PAD, PAD, a1, b0, PAD, a2, b1, c0, a3, b2, c1, PAD, b3, c2, PAD, PAD, c3]`
+
+### 5.4 Component Breakdown
 
 #### Token Embedding
-- `nn.Embedding(vocab_size=1025, d_model=768)` — one embedding **per codebook** (6 total).
-- Input tokens `[B, T, n_q]` → look up each codebook's embedding → summed `/sqrt(n_q)` → `[B, T, d_model]`.
+- Single shared `nn.Embedding(vocab_size=1025, d_model=576)` — one embedding for all codebooks.
 - Token ids: 0–1023 = DAC codes; **1024 = BOS and PAD** (shared special token).
 
+#### Delay Embedding (`delay_emb`)
+- `nn.Embedding(n_codebooks=4, d_model=576)` — a learned per-slot embedding added to each flat position.
+- Slot = `position % n_codebooks`, identifying which codebook the token belongs to.
+- Allows the transformer to distinguish codebook-0 tokens from codebook-3 tokens in the flat stream.
+
 #### Rotary Positional Embedding (RoPE)
-- `RotaryEmbedding(dim=head_dim=64, theta=10000.0, max_seq_len=8192)`.
-- Precomputes `cos_cached`, `sin_cached` buffers of shape `[8192, 32]`.
+- `RotaryEmbedding(dim=head_dim=48, theta=10000.0, max_seq_len=8192)`.
+- Precomputes `cos_cached`, `sin_cached` buffers of shape `[8192, 24]`.
 - Applied to **query and key only** in `CausalSelfAttention`, GPT-NeoX-style interleaved half-rotation.
 - RoPE enables clip-length changes without retraining positional embeddings.
 
 #### CausalSelfAttention (GQA)
 - **Separate Q and KV** projections:
   - `q_proj`: `nn.Linear(d_model, d_model, bias=False)` — 12 query heads.
-  - `kv_proj`: `nn.Linear(d_model, 2 * n_kv_heads * head_dim, bias=False)` — 4 key/value heads (n_kv_heads=4), each head_dim=64.
+  - `kv_proj`: `nn.Linear(d_model, 2 * n_kv_heads * head_dim, bias=False)` — 4 key/value heads (n_kv_heads=4), each head_dim=48.
 - Reshapes q `[B, T, d]` → `[B, n_heads, T, head_dim]`, k/v → `[B, n_kv_heads, T, head_dim]`.
 - Applies RoPE to q and k.
-- **KV head expansion**: `k.repeat_interleave(n_rep=3, dim=1)` to match 12 query heads.
+- **KV head expansion**: `torch.cat([k] * n_rep, dim=1)` to match 12 query heads.
 - Attention via **`F.scaled_dot_product_attention`** (Flash Attention path):
   - Full forward: `is_causal=True`.
   - KV-cache path: concatenates past `(k, v)` with current, `is_causal=False`.
 - Separate `attn_drop` and `resid_drop` `nn.Dropout` layers.
 
 #### FeedForward (SwiGLU)
-- SwiGLU gated MLP: `Linear(d_model, hidden) × 2 (w1, w3) → act(w1(x)) * w3(x) → Linear(hidden, d_model) (w2)`.
-- `hidden = int(2/3 * d_ff) = 2048`.
-- Activation: `F.silu` (Sigmoid Linear Unit).
+- SwiGLU gated MLP: `Linear(d_model, hidden) × 2 (w1, w3) → F.silu(w1(x)) * w3(x) → Linear(hidden, d_model) (w2)`.
+- `hidden = int(2/3 * d_ff) = 1878`.
+- Activation: `F.silu` (Sigmoid Linear Unit). Two dropout layers (one after element-wise gate, one after w2).
 
 #### TransformerBlock
 - **Pre-RMSNorm** residual: `x = x + attn(rmsnorm1(x))` → `x = x + ff(rmsnorm2(x))`.
 - RMSNorm: `x * rms(x).rsqrt() * weight`, no bias or mean-centering.
 
-#### Parallel Codebook Heads (`_ar_heads`)
-- One `nn.Linear(d_model, vocab_size, bias=False)` per codebook (6 heads).
-- Each head predicts the distribution for its codebook.
-- **Autoregressive conditioning within a frame**: codebook-k is conditioned on codes 0..k-1 via `code_cond_emb`, an embedding lookup that is added to the transformer output before applying the k-th head.
-- Output: `torch.stack(logits_list, dim=2)` → `[B, T, n_q, vocab]`.
-
-### 5.4 Forward Pass
+### 5.5 Forward Pass
 
 ```python
-def forward(tokens, cond_codes=None, past_kvs=None):
-    # tokens: [B, T, n_q] long
-    # cond_codes: optional conditioning codes (for CausalLM-style use)
-    # past_kvs: optional list of per-block (k, v) for KV-cache
+def forward(tokens, past_kvs=None, artist_ids=None):
+    # tokens: [B, T_flat] — flat delay-pattern input
 
-    x = self.token_emb(tokens)                         # [B, T, n_q, d_model]
-    x = x.sum(dim=-2) / math.sqrt(self.n_codebooks)   # [B, T, d_model]
+    x = token_emb(tokens)                          # [B, T, d_model]
+    slot_ids = arange(T) % n_codebooks
+    x = x + delay_emb(slot_ids)                    # [B, T, d_model]
+    if artist_ids is not None:
+        x = x + artist_emb(artist_ids).unsqueeze(1)  # [B, 1, d_model] broadcast
 
     if past_kvs is None:
-        # Full forward (training)
         cos, sin = rope(T)
         x = drop(x)
         for block in blocks:
             x, _ = block(x, cos, sin, past_kv=None)
         x = ln_f(x)
-        logits = self._ar_heads(x, cond_codes)          # [B, T, n_q, vocab]
+        logits = lm_head(x)                         # [B, T, vocab]
         return logits
-
     else:
-        # KV-cache path (generation)
+        # KV-cache path
         past_len = 0 if past_kvs[0] is None else past_kvs[0][0].size(2)
         T_new = tokens.size(1)
-        cos, sin = rope(past_len + T_new)[past_len:]
+        cos, sin = rope(past_len + T_new)
+        cos = cos[past_len:past_len + T_new]
+        sin = sin[past_len:past_len + T_new]
         x = drop(x)
         present_kvs = []
         for i, block in enumerate(blocks):
-            pk = past_kvs[i] if i < len(past_kvs) else None
-            x, kv = block(x, cos, sin, past_kv=pk)
+            x, kv = block(x, cos, sin, past_kv=past_kvs[i])
             present_kvs.append(kv)
-        x = ln_f(x)
-        logits = self._ar_heads(x, cond_codes)
+        h = ln_f(x)
+        logits = lm_head(h)
         return logits, present_kvs
 ```
 
-### 5.5 Loss Function
+### 5.6 Loss Function
 
 ```python
 def lm_loss(logits, targets, ignore_index=-100, label_smooth=0.05):
-    # CE with label_smoothing baked in
+    # Single-head CE on flat sequence
     return F.cross_entropy(
-        logits.transpose(1, 2),   # [B, V, T] for CE
-        targets,
+        logits.reshape(-1, logits.size(-1)),
+        targets.reshape(-1),
         ignore_index=ignore_index,
-        label_smoothing=label_smooth
+        label_smoothing=label_smooth,
     )
 ```
 
-Loss is computed **per codebook** and weighted by `codebook_weights = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)` — configurable per-codebook weighting.
+During training, the model receives `flat[:, :-1]` (input) and predicts `flat[:, 1:]` (target).
+Pad positions (delay slots filled with `CODEBOOK_SIZE`) are ignored via `ignore_index`.
 
-### 5.6 FineAudioLM (Two-Stage Fine Model)
+Per-codebook losses are computed by grouping the flat loss by `(position + 1) % n_q`:
 
+```python
+positions = arange(T_flat)
+cb_idx = (positions + 1) % n_q  # which codebook this target belongs to
+ce_valid = ce_all[valid_mask]    # only non-pad positions
+for k in range(n_q):
+    per_cb_loss[k] = ce_valid[cb_idx == k].mean()
+```
+
+Weighted by `codebook_weights = (0.8, 0.9, 1.0, 1.1)` — higher weights for finer codebooks.
+
+### 5.7 Artist Conditioning & Classifier-Free Guidance
+
+**Implementation:** `src/model.py:AudioLM.body_forward` (line 261–262, 277–278)
+
+Artist conditioning is injected as a **learned bias vector** added to the token + delay
+embedding at every position:
+
+```python
+x = token_emb(tokens) + delay_emb(slot_ids)  # [B, T, d_model]
+if artist_ids is not None:
+    x = x + artist_emb(artist_ids).unsqueeze(1)  # [B, 1, d_model], broadcast
+```
+
+| Property | Value |
+|---|---|
+| `num_artists` | 274 (273 from dreamscape `Artist - Title` filenames + 1 `__unknown__`) |
+| `artist_emb.shape` | `[274, 576]` = 158k params |
+| Data source | Only the `train_data/dreamscape/` folder has filenames with `Artist - Title` pattern |
+| Unconditioned folders | Ambiqo, ascendia., trapeia, Union Entertainment, Valley View Records (1,643 files) |
+
+**Training (CFG dropout).** 10% of samples in each batch have their `artist_id` replaced
+with 0 (null/unknown). This teaches the model to generate unconditionally, enabling
+classifier-free guidance at inference.
+
+**Inference (CFG).** At each autoregressive step, the model runs two forward passes:
+one with the real artist embedding and one with null (artist_id=0). Logits are combined:
+
+```python
+logits = logits_uncond + guidance_scale * (logits_cond - logits_uncond)
+```
+
+The KV cache is maintained separately for each pass (2× memory during generation).
+Implemented in `src/generate.py:_sample_delay` via `guidance_scale` and `artist_id`
+parameters.
+
+### 5.8 Legacy Models (Backward Compatibility)
+
+#### `_LegacyParallelAudioLM`
+**Implementation:** `src/model.py:_LegacyParallelAudioLM`
+
+The original parallel-codebook-head design, moved to a legacy class. Uses per-codebook
+`token_emb` (ModuleList of n_q embeddings), per-codebook `lm_heads`, and within-frame
+`code_cond_emb` for autoregressive conditioning. Input `[B, T, n_q]`, output `[B, T, n_q, vocab]`.
+Kept for loading old checkpoints.
+
+#### `FineAudioLM` (Legacy)
 **Implementation:** `src/model.py:FineAudioLM`
 
-Predicts remaining (fine) codebooks conditioned on coarse hidden states via prefix-prompt conditioning. The coarse body's hidden state is projected and prepended along the time axis; self-attention operates over `[prefix; fine_tokens]`.
+Predicts fine codebooks conditioned on coarse hidden states via prefix-prompt conditioning.
+Uses `coarse_proj` to project coarse hidden states and prepend them along the time axis.
 
 | Component | Detail |
 |---|---|
-| Base | Same Transformer architecture as AudioLM |
-| Conditioning | Coarse hidden state projected via `prefix_proj` (linear) and prepended as KV-cache prefix |
-| `prime_prefix(coarse_hidden)` | Pre-computes and returns KV-cache for the coarse prefix |
+| Base | `_LegacyParallelAudioLM`-style architecture |
+| Conditioning | Coarse hidden → `coarse_proj` (linear) → prepended as prefix |
+| `prime_prefix(coarse_hidden)` | Pre-computes KV-cache for the coarse prefix |
 
-### 5.7 CoarseToFineAudioLM (Two-Stage Wrapper)
-
+#### `CoarseToFineAudioLM` (Legacy)
 **Implementation:** `src/model.py:CoarseToFineAudioLM`
 
-Two-stage model wrapper. Stage 1 (`.coarse`) is an `AudioLM` predicting coarse codebooks (e.g., cb0–cb1). Stage 2 (`.fine`) is a `FineAudioLM` predicting fine codebooks (e.g., cb2–cb5) conditioned on coarse hidden states.
+Two-stage wrapper. Stage 1 (`.coarse`) is `_LegacyParallelAudioLM` predicting coarse codebooks
+(e.g., cb0–cb1). Stage 2 (`.fine`) is `FineAudioLM` predicting fine codebooks (e.g., cb2–cb3)
+conditioned on coarse hidden states.
 
 | Config | Default | Notes |
 |---|---|---|
 | `coarse_codebooks` | 2 | Number of codebooks predicted by stage 1 |
-| `fine_codebooks` | 4 | Number of codebooks predicted by stage 2 (total n_q) |
+| `fine_codebooks` | 2 | Number of codebooks predicted by stage 2 (total n_q = 4) |
 
-Training forward returns `[B, T, n_codebooks, vocab]` — same shape as single-stage.
+Training forward returns `[B, T, n_codebooks, vocab]` — kept for backward compat with old two-stage checkpoints.
 
-### 5.8 Latent Autoencoder (LatentAE)
+### 5.9 Latent Autoencoder (LatentAE)
 
 **Implementation:** `src/latent_ae.py`
 
@@ -458,39 +540,48 @@ The sampler produces a latent that is then decoded through the frozen AE's decod
 | Property | Value |
 |---|---|
 | Directory | `instrumentals/` |
-| Formats | `.mp3` (primary), `.wav`, `.flac`, `.ogg` |
+| Formats | `.mp3`, `.wav`, `.flac`, `.ogg`, `.aac`, `.opus` |
 
 ### 6.2 Precompute Cache (`precompute_cache()`)
+
+Encodes full songs (no tiling) into a single binary memory-mapped file for fast random access.
 
 For each track:
 
 1. Load and resample to 24 kHz mono.
-2. Generate evenly-spaced 10-second clips (capped by `MAX_CLIPS=128`).
-3. Encode with **DAC `n_quantizers=6`**: `encode_audio(clip, sr, n_quantizers=6)`.
-4. Transpose → `[T_frames, n_q]` int64; save as `.npy` (or `.pt`).
-5. If augmentation is enabled, generate augmented copies (pitch shift + time stretch + EQ) using `src/augment.py`.
+2. Trim leading silence via `librosa.effects.trim(top_db=40)`.
+3. Peak-normalize to 0.99.
+4. Reject tracks < 2 s after trim, RMS < 0.01, or longer than `MAX_SECONDS=600`.
+5. Encode in chunks (30 s at a time) with **DAC `n_quantizers=LM_N_CODEBOOKS=4`** to keep VRAM bounded.
+6. Write codes as contiguous int16 bytes to `cache.bin`, append entry to `cache.index.json`.
 
 | Result | Value |
 |---|---|
 | Cache directory | `data/encoded_cache/` |
-| Per-file shape | `[T, 6]` int64 |
+| Binary file | `cache.bin` — flat int16 `[total_frames, n_q]` memmap |
+| Index file | `cache.index.json` — song list with `{stem, offset, T, rms}` |
+| Per-song shape | `[T_total, 4]` int64 (read via memmap slice) |
 
 Edge cases:
-- Tracks that don't fill one full clip: padded with zeros.
-- Tracks < 5 s: skipped entirely.
+- Songs > 600 s: truncated.
+- Songs < 2 s after silence trim or RMS < 0.01: skipped.
+- Idempotent: re-running skips already-cached stems (identified by MD5 hash).
 
 ### 6.3 AudioCodeDataset
 
 At construction time:
 
-1. Reads all cached clip files from `CACHE_DIR`.
-2. Splits: last `val_size` files → validation; remainder → training.
-3. Stores raw code arrays `[T, n_q]` in memory (no flattening, no delay-pattern applied).
+1. Opens `cache.bin` as `np.memmap` and reads `cache.index.json`.
+2. Splits: `val_size` songs → validation; remainder → training (by song, deterministic by seed).
+3. Weighted sampling: songs are sampled proportional to `RMS²` (louder songs seen more often).
+4. Random-length segments (600, 750, or 1050 frames ≈ 8 s, 10 s, 14 s) drawn from random positions within the selected song.
 
 | Property | Value |
 |---|---|
-| Train/val split | Song-aware holdout (`val_size` clips from held-out songs), deterministic by seed |
-| Per-clip shape | `[T=750, n_q=6]` int64 |
+| Train/val split | Song-aware holdout (`val_size` songs held out), deterministic by seed |
+| Sample shape | `[T_segment, n_q=4]` int64 — raw codes in parallel format |
+| Length selection | Uniform random from `SUPPORTED_LENGTHS = (600, 750, 1050)` |
+| Batch strategy | `UniformLengthBatchSampler` — all items in a batch share same target length |
 
 ### 6.4 Collate Function
 
@@ -501,6 +592,7 @@ def collate_fn(batch, pad_token=1024):
 ```
 
 - `mask[i, j] = True` at real frame positions, `False` at padding positions.
+- The delay pattern is applied inside `train_step` via `build_delay_input(codes, pad_token)`.
 - Training loss ignores padded positions via `ignore_index=pad_token`.
 
 ---
@@ -531,13 +623,14 @@ class TrainConfig:
     ema_decay:       float = 0.999
     use_ema:         bool  = True
     eval_generate:   bool  = True
-    eval_seconds:    float = 3.0
+    eval_seconds:    float = 6.0
+    eval_max_batches: int  = 50
     log_csv:         str   = "checkpoints/training_log.csv"
     resume:          str   = None
     num_workers:     int   = 2
     prefetch_factor: int   = 2
     no_compile:      bool  = False
-    codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    codebook_weights: tuple = (0.8, 0.9, 1.0, 1.1)   # 4 values, one per codebook
     lr_floor:        float = 0.01     # fraction of peak LR
     mode:            str   = "single"  # single | two_stage | ae | diffusion
     # Two-stage mode
@@ -550,7 +643,7 @@ class TrainConfig:
     ae_downsample:     int   = 2
     ae_d_model:        int   = 1280
     ae_n_blocks:       int   = 2
-    ae_codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+    ae_codebook_weights: tuple = (1.0, 1.0, 1.0, 1.0)
     # Diffusion mode
     ae_checkpoint:     str   = None    # frozen AE .pt path
     latent_scale:      float = 0.0     # 0 = auto-calibrate at startup
@@ -560,6 +653,16 @@ class TrainConfig:
     diff_sigma_loc:    float = -1.4
     diff_sigma_scale:  float = 1.0
     n_sample_steps:    int   = 30
+    eval_sigma_max:    float = 2.0
+    min_snr_gamma:     float = 5.0
+    # DiT architecture overrides
+    dit_d_model:       int   = 1024
+    dit_n_heads:       int   = 16
+    dit_n_kv_heads:    int   = 8
+    dit_n_layers:      int   = 12
+    dit_d_ff:          int   = 4096
+    subset_n:          int   = 0     # limit dataset to N songs (0 = all)
+    target_length:     int   = None  # fixed frame length for all items
 ```
 
 ### 7.2 Optimizer & Schedule
@@ -574,22 +677,33 @@ class TrainConfig:
 | Floor | `lr * 0.1` after `max_steps` (configurable via `lr_floor`) |
 | Gradient clipping | `max_norm = 1.0` |
 
-### 7.3 Training Step
+### 7.3 Training Step (Delay-Pattern)
 
 ```python
-def train_step(model, tokens, mask, pad_token, label_smooth):
-    # tokens: [B, T, n_q=6]
-    logits = model(tokens)[:, :-1, :, :]       # shift left for next-frame
-    targets = tokens[:, 1:, :]                   # target next frame
-    targets = targets.masked_fill(~mask[:, 1:, None], pad_token)
-    # Per-codebook weighted CE loss
-    loss = 0.0
-    for c in range(n_q):
-        loss += codebook_weights[c] * F.cross_entropy(
-            logits[:, :, c, :].transpose(1, 2), targets[:, :, c],
-            ignore_index=pad_token, label_smoothing=label_smooth
-        )
-    return loss / sum(codebook_weights)
+def train_step(model, tokens, mask, pad_token, label_smooth, codebook_weights):
+    # tokens: [B, T, n_q=4] — parallel codes from collate_fn
+    codes = tokens.transpose(1, 2)              # [B, n_q, T]
+    flat = build_delay_input(codes, pad_token)  # [B, (T+n_q-1)*n_q]
+
+    logits = model(flat[:, :-1])                # [B, T_flat-1, vocab]
+    tgt = flat[:, 1:]                           # shift by 1
+
+    ce_all = F.cross_entropy(
+        logits.reshape(-1, logits.size(-1)),
+        tgt.reshape(-1),
+        ignore_index=pad_token,
+        label_smoothing=label_smooth,
+        reduction="none",
+    )
+    valid_mask = (tgt != pad_token).reshape(-1)
+    loss = ce_all[valid_mask].mean()
+
+    # Per-codebook grouping
+    positions = arange(T_flat)
+    cb_idx = ((positions + 1) % n_q)[valid_mask]
+    per_cb = [ce_all[valid_mask][cb_idx == k].mean() for k in range(n_q)]
+
+    return loss, per_cb
 ```
 
 ### 7.4 Main Loop Summary
@@ -604,20 +718,22 @@ def train_step(model, tokens, mask, pad_token, label_smooth):
    Send to GPU.
 3. [Resume] Load checkpoint, handle _orig_mod prefix, restore EMA + optimizer.
 4. torch.compile(raw_model, mode="default").
-5. Dataset → train/val split → DataLoader(num_workers=2, prefetch_factor=2, drop_last=True).
+5. Dataset → AudioCodeDataset (full-song cache.bin with random-length segments)
+   → UniformLengthBatchSampler (all items in batch share same target length)
+   → DataLoader(num_workers=0, batch_sampler=..., collate_fn=collate_fn)
 6. AdamW(..., betas=(0.9, 0.95), weight_decay=0.1)
 7. EMA model: clone of raw_model, updated via ema_p *= 0.999; ema_p += model_p * (1 - 0.999)
 
 8. For each step:
    a. Loop over grad_accum micro-batches:
-      - with torch.autocast("cuda", dtype=bfloat16): loss = train_step(...)
+      - with torch.autocast("cuda", dtype=bfloat16): loss = train_step(...) (or train_step_ae / train_step_diffusion)
       - (loss / grad_accum).backward()
    b. clip_grad_norm_(max_norm=1.0)
    c. Update LR via cosine schedule
    d. optimizer.step(); optimizer.zero_grad(set_to_none=True)
    e. EMA update
 
-9. Every eval_every steps: val loss + sample generation.
+9. Every eval_every steps: val loss (using delay-pattern build_delay_input for single mode) + sample generation.
 10. Every save_every steps: save checkpoint.
 ```
 
@@ -685,37 +801,67 @@ def train_step(model, tokens, mask, pad_token, label_smooth):
 
 Cache and non-cache produce **exact identical outputs** at temperature=0.
 
-### 8.2 Decoding Parameters
+### 8.2 Delay-Pattern Sampling
+
+The primary sampling path (`_sample_delay`) generates a flat token stream and converts back to parallel codes:
+
+```
+BOS context: n_q tokens (cb0 position seeded with CODEBOOK_SIZE//2, rest CODEBOOK_SIZE)
+For each position from n_q .. total_tokens-1:
+    if CFG enabled (guidance_scale > 1, artist_id set):
+        # Two KV-cache forward passes
+        h_uncond, kvs_u = body_forward(token, kvs_uncond, artist_ids=[0])
+        h_cond,   kvs_c = body_forward(token, kvs_cond,   artist_ids=[artist_id])
+        logits = lm_head(h_uncond) + guidance_scale * (lm_head(h_cond) - lm_head(h_uncond))
+    else:
+        logits = lm_head(h[:, -1:])      # single head
+    token  = sample(logits)
+    feed token back as next input
+flat = [BOS tokens; generated tokens]
+codes = flat_to_codes(flat, n_q, n_frames)  # [B, n_q, n_frames]
+codes = clamp(0, CODEBOOK_SIZE-1)  # BOS seed now safe, no clamp artifacts
+```
+
+The BOS position 0 (which becomes cb0's first decoded frame) was originally `CODEBOOK_SIZE`
+(out of valid DAC range [0, 1023]), causing a silent clamp-to-1023. Fixed by seeding with
+`CODEBOOK_SIZE // 2` (512) — a valid, non-degenerate token.
+
+### 8.3 Decoding Parameters
 
 ```python
-sample(model, n_frames, n_q=6,
+sample(model, n_frames, n_q=4,
        temperature=1.0,   # 0.0 = greedy argmax
        top_k=0,           # 0 = disabled
        top_p=0.9,         # nucleus sampling
        rep_penalty=1.0,   # 1.0 = disabled; >1 penalizes repeated tokens
        device=auto,
-       use_cache=True) → Tensor[n_frames, n_q]
+       use_cache=True) → Tensor[n_q, n_frames]
 ```
 
-### 8.3 End-to-End Generation Pipeline
+The `sample()` function auto-detects model type: delay-pattern `AudioLM` (primary), legacy
+`CoarseToFineAudioLM`, or legacy `_LegacyParallelAudioLM` — dispatching to the correct
+inner sampler.
+
+### 8.4 End-to-End Generation Pipeline
 
 ```python
-def generate_audio(model, seconds=10.0, n_q=6,
+def generate_audio(model, seconds=10.0, n_q=4,
                    temperature=1.0, top_k=0, top_p=0.9,
                    device=auto, use_cache=True) → Tensor[1, T]:
 
     n_frames = int(seconds * 75)              # 10 s → 750
-    codes    = sample(model, n_frames, ...)   # [n_frames, n_q]
-    wav      = decode_audio(codes.permute(1,0).unsqueeze(0))  # [1, n_q, T] → [1, 240000]
+    codes    = sample(model, n_frames, ...)   # [n_q, n_frames]
+    codes    = codes.unsqueeze(0)             # [1, n_q, n_frames]
+    wav      = decode_audio(codes, device=device)  # [1, 240000]
 
     return wav
 ```
 
-### 8.4 Diffusion Generation Pipeline
+### 8.5 Diffusion Generation Pipeline
 
 ```python
 def sample_diffusion(dit, ae, latent_scale, seconds, n_steps=30,
-                     sigma_max=10.0, sigma_min=0.002, device=auto) → Tensor[1, T_latent, latent_dim]:
+                     sigma_max=2.0, sigma_min=0.002, device=auto) → Tensor[1, T_latent, latent_dim]:
     # Sample latent from pure noise via DPM++ 2M Karras
     z = dpmpp_2m_karras(dit, shape, sigmas, ...)
     return z * latent_scale  # scale to match AE training distribution
@@ -729,11 +875,12 @@ def decode_from_z(z, ae, seconds, device) → Tensor[1, T]:
 
 Diffusion generation auto-detects sibling `ae_best.pt` / `ae_last.pt` files or accepts an explicit `--ae_checkpoint` path.
 
-### 8.5 Context Limits
+### 8.6 Context Limits
 
-At `max_seq_len = 8192` and `n_q = 6`:
-- Maximum frames: `8192`
-- Maximum duration: `8192 ÷ 75 ≈ 109 seconds`
+At `max_seq_len = 8192` and `n_q = 4`:
+- Maximum flat tokens: `8192`
+- Maximum frames: `(8192 / n_q) - n_q + 1 ≈ 2045`
+- Maximum duration: `2045 ÷ 75 ≈ 27 seconds`
 
 The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on overlong requests exceeding `model.config.max_seq_len`.
 
@@ -772,10 +919,8 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 **Implementation:** `bench/`
 
 | Script | Purpose |
-|---|---|
-| `bench_batch_sweep.py` | GPU occupancy: times fwd-loss-bwd at various batch sizes to find SM saturation point. |
-| `bench_gpu_vs_overhead.py` | Bottleneck diagnosis: distinguishes GPU-compute-bound vs CPU-overhead-bound training. |
-| `bench/overfit.py` | Single-clip sanity: verifies LM can memorize one clip and reconstruct with primed generation. |
+|---|---|---|
+| `bench/overfit.py` | Single-clip sanity: verifies LM can memorize one clip (delay-pattern training loop) and reconstruct with primed generation. |
 | `bench/overfit_diffusion.py` | Overfit test for the diffusion (DiT) path. |
 | `bench/eval_ae.py` | Autoencoder evaluation script. |
 | `bench/recon_ae.py` | Autoencoder reconstruction script. |
@@ -787,17 +932,17 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 ## 11. Test Coverage
 
 | Test file | What it validates |
-|---|---|
+|---|---|---|
 | `tests/test_roundtrip.py` | DAC encode/decode/save round-trip; codes ∈ [0, 1023]; recon length ratio ∈ [0.93, 1.07] |
-| `tests/test_delay_pattern.py` | (Legacy) `apply ∘ revert = identity` for delay pattern — not in training path |
-| `tests/test_dataset.py` | Multi-clip generation; short-song padding; too-short skip; cache integrity |
-| `tests/test_model.py` | Param count ∈ [25M, 100M]; forward shape `[B, T, n_q, 1025]`; causality; loss is finite; also tests `FineAudioLM` and `CoarseToFineAudioLM` |
-| `tests/test_train.py` | Smoke train (5 steps) produces checkpoint + CSV; resume correctness |
+| `tests/test_delay_pattern.py` | Delay-pattern functions: `apply ∘ revert = identity`, batched `build_delay_input` / `flat_to_codes` roundtrip, loss mask, truncation |
+| `tests/test_dataset.py` | Multi-clip generation; short-song padding; too-short skip; cache integrity (`cache.bin` + `cache.index.json`) |
+| `tests/test_model.py` | Param count ∈ [25M, 100M]; forward shape `[B, T_flat, vocab]`; causality; loss is finite; also tests `_LegacyParallelAudioLM`, `FineAudioLM` and `CoarseToFineAudioLM` |
+| `tests/test_train.py` | Smoke train (5 steps) with fake cache; checkpoint + CSV produced; resume correctness |
 | `tests/test_generate.py` | `sample(T=0)` cache vs no-cache identical; returned shape `[n_frames, n_q]`; two-stage sampling shape and cache equivalence |
-| `tests/test_overfit.py` | Overfit loss decreases ≥10×; primed greedy match > 70%; KV-cache equivalence |
-| `tests/test_gui.py` | Checkpoint load/save (single, two-stage, DiT, DiT+AE); missing-key error; generation smoke; too-long raises `ValueError` |
-| `tests/test_dit.py` | DiT shapes, param count (75-95M), identity init (AdaLN gates zero), diffusion loss finite/positive, deterministic output |
-| `tests/test_scheduler.py` | Karras sigma shape/monotonic/endpoints, LogNormal positivity, EDM preconditioning, DPM++ 2M sampler, min-SNR weighting |
+| `tests/test_overfit.py` | Overfit loss decreases to <0.1 via delay-pattern `overfit_train`; KV-cache equivalence |
+| `tests/test_gui.py` | Checkpoint load/save (single, two-stage, DiT, DiT+AE); missing-key error; generation smoke; too-long raises `ValueError`; `detect_checkpoint_type`; AE checkpoint detection |
+| `tests/test_dit.py` | DiT shapes, param count (180-250M), identity init (AdaLN gates zero), diffusion loss finite/positive, deterministic output |
+| `tests/test_scheduler.py` | Karras sigma shape/monotonic/endpoints, LogNormal positivity, EDM preconditioning, DPM++ 2M sampler (oracle denoiser, step count), min-SNR weighting, diffusion loss masking |
 | `tests/test_latent_ae.py` | LatentAE forward shapes, variable-length handling, loss, overfit to near-zero CE, param count (30-85M) |
 
 ---
@@ -814,35 +959,36 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | Frame stride | 320 samples | DAC fixed |
 | Frame rate | 75 Hz | 24 000 ÷ 320 |
 | Codebook entries | 1 024 | DAC fixed |
-| n_q (LM) | **6** | `src/encode.py:LM_N_CODEBOOKS` |
+| n_q (LM) | **4** | `src/encode.py:LM_N_CODEBOOKS` |
 | Vocab id range | 0 – 1 023 | DAC fixed |
 | BOS / PAD token id | **1 024** | `src/encode.py:CODEBOOK_SIZE` |
 | Target bandwidth | 6.0 (round-trip) | `src/encode.py:TARGET_BANDWIDTH` |
 
-### 12.2 Stage B — Transformer LM
+### 12.2 Stage B — Transformer LM (Delay-Pattern)
 
 | Parameter | Value | Source |
 |---|---|---|
 | vocab_size | 1 025 | `src/model.py:ModelConfig` |
-| n_codebooks | **6** | `src/model.py:ModelConfig` |
-| d_model | **1024** | `src/model.py:ModelConfig` |
-| n_heads | **16** | `src/model.py:ModelConfig` |
-| n_kv_heads | **8** | `src/model.py:ModelConfig` — GQA |
-| head_dim | **64** | d_model ÷ n_heads |
-| n_layers | **12** | `src/model.py:ModelConfig` |
-| d_ff | **4 096** | `src/model.py:ModelConfig` (SwiGLU hidden = 2 730) |
+| n_codebooks | **4** | `src/model.py:ModelConfig` |
+| d_model | **576** | `src/model.py:ModelConfig` |
+| n_heads | **12** | `src/model.py:ModelConfig` |
+| n_kv_heads | **4** | `src/model.py:ModelConfig` — GQA (3:1 ratio) |
+| head_dim | **48** | d_model ÷ n_heads |
+| n_layers | **10** | `src/model.py:ModelConfig` |
+| d_ff | **2 816** | `src/model.py:ModelConfig` (SwiGLU hidden = 1 878) |
 | dropout | **0.05** | `src/model.py:ModelConfig` |
 | max_seq_len | **8 192** | `src/model.py:ModelConfig` |
 | rope_theta | 10 000.0 | `src/model.py:ModelConfig` |
+| Architecture | Delay-pattern single-token (flat `[B, T_flat]` → single `lm_head`) | `src/model.py:AudioLM` |
+| Slot embedding | `delay_emb`: per-codebook-slot identity (`position % n_codebooks`) | `src/model.py:AudioLM` |
 | Activation | SwiGLU (`F.silu` gated) | `src/model.py:FeedForward` |
 | Normalization | Pre-RMSNorm | `src/model.py:TransformerBlock` |
 | Attention | `F.scaled_dot_product_attention` (Flash) | `src/model.py:CausalSelfAttention` |
 | RoPE application | q and k only, GPT-NeoX interleave | `src/model.py:RotaryEmbedding` |
 | lm_head weight tie | **No** (untied) | `src/model.py:AudioLM` |
-| Codebook heads | 6 separate `nn.Linear`, per-codebook conditioning via `code_cond_emb` | `src/model.py:AudioLM._ar_heads` |
-| Codebook weight loss | (1.0, 1.0, 1.0, 1.0, 1.0, 1.0) | `src/train.py:TrainConfig` |
+| Codebook weight loss | (0.8, 0.9, 1.0, 1.1) | `src/train.py:TrainConfig` |
 | Label smoothing | **0.05** | `src/train.py:TrainConfig` |
-| **~Parameter count** | **~151M** | `AudioLM.num_params()` |
+| **~Parameter count** | **~42.5M** | `AudioLM.num_params()` |
 
 ### 12.3 Training
 
@@ -864,11 +1010,21 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | torch.compile mode | `"default"` (inductor) | `src/train.py` |
 | EMA decay | 0.999 | `src/train.py:TrainConfig` |
 | Seed | 42 | `src/train.py:TrainConfig` |
-| Val hold-out | **336** cached clips | `src/train.py:TrainConfig` |
+| Val hold-out | **336** songs | `src/train.py:TrainConfig` |
 | Eval interval | 1 000 steps | `src/train.py:TrainConfig` |
 | Save interval | **2 000** steps | `src/train.py:TrainConfig` |
-| Eval sample seconds | 3.0 s | `src/train.py:TrainConfig` |
+| Eval sample seconds | 6.0 s | `src/train.py:TrainConfig` |
+| Eval max batches | 50 | `src/train.py:TrainConfig` |
 | DataLoader workers | **2** (prefetch_factor=2) | `src/train.py:TrainConfig` |
+| Target lengths | (600, 750, 1050) frames (8–14 s) | `src/dataset.py:AudioCodeDataset` |
+| Sigma loc (diffusion) | -1.4 | `src/train.py:TrainConfig` |
+| Sigma scale (diffusion) | 1.0 | `src/train.py:TrainConfig` |
+| Min-SNR gamma | 5.0 | `src/train.py:TrainConfig` |
+| DiT d_model override | 1024 | `src/train.py:TrainConfig` |
+| DiT n_heads | 16 | `src/train.py:TrainConfig` |
+| DiT n_kv_heads | 8 | `src/train.py:TrainConfig` |
+| DiT n_layers | 12 | `src/train.py:TrainConfig` |
+| DiT d_ff | 4096 | `src/train.py:TrainConfig` |
 
 ### 12.4 Sampling
 
@@ -878,16 +1034,18 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | top_k | 0 (disabled) | `src/generate.py:sample` |
 | top_p | 0.9 (nucleus) | `src/generate.py:sample` |
 | rep_penalty | 1.0 (disabled; >1 penalizes repeats) | `src/generate.py:sample` |
-| n_q | LM_N_CODEBOOKS (6) | `src/generate.py:generate_audio` |
+| n_q | LM_N_CODEBOOKS (4) | `src/generate.py:generate_audio` |
 | use_cache | True (KV-cache) | `src/generate.py:sample` |
 | n_decode_codebooks | None (use all) | `src/generate.py:generate_audio` |
+| Sampling algorithm | Delay-pattern flat stream → `flat_to_codes` | `src/generate.py:_sample_delay` |
+| Legacy fallback | `_sample_single_legacy` / `_sample_two_stage` for old checkpoints | `src/generate.py:sample` |
 
 ### 12.5 Latent Autoencoder (Stage C)
 
 | Parameter | Value | Source |
 |---|---|---|
 | vocab_size | 1 025 | `src/latent_ae.py:LatentAEConfig` |
-| n_codebooks | **6** | `src/latent_ae.py:LatentAEConfig` |
+| n_codebooks | **4** | `src/latent_ae.py:LatentAEConfig` |
 | d_model | **1 280** | `src/latent_ae.py:LatentAEConfig` |
 | latent_dim | **1 024** | `src/latent_ae.py:LatentAEConfig` |
 | downsample | **2** | `src/latent_ae.py:LatentAEConfig` |
@@ -902,18 +1060,19 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 
 | Parameter | Value | Source |
 |---|---|---|
-| latent_dim | **512** | `src/dit.py:DiTConfig` |
-| d_model | **768** | `src/dit.py:DiTConfig` |
-| n_heads | **12** | `src/dit.py:DiTConfig` |
-| n_kv_heads | **4** | `src/dit.py:DiTConfig` — GQA |
-| n_layers | **8** | `src/dit.py:DiTConfig` |
-| d_ff | **3 072** | `src/dit.py:DiTConfig` |
+| latent_dim | **512** (auto-detected from AE checkpoint) | `src/dit.py:DiTConfig` |
+| d_model | **1024** (configurable via `--dit_d_model`) | `src/dit.py:DiTConfig` |
+| n_heads | **16** (configurable via `--dit_n_heads`) | `src/dit.py:DiTConfig` |
+| n_kv_heads | **8** (configurable via `--dit_n_kv_heads`) | `src/dit.py:DiTConfig` — GQA |
+| n_layers | **12** (configurable via `--dit_n_layers`) | `src/dit.py:DiTConfig` |
+| d_ff | **4 096** (configurable via `--dit_d_ff`) | `src/dit.py:DiTConfig` |
 | dropout | **0.05** | `src/dit.py:DiTConfig` |
 | max_seq_len | **8 192** | `src/dit.py:DiTConfig` |
 | Modulation | AdaLN-zero (DiT-2 style) | `src/dit.py:DiTBlock` |
 | Timestep conditioning | Sinusoidal `log(σ)/4` → MLP | `src/dit.py:TimestepEmbedding` |
 | Attention | Bidirectional GQA + RoPE (no KV-cache) | `src/dit.py:SelfAttention` |
-| **~Parameter count** | **~75-95M** | `DiT.num_params()` |
+| Input/output projections | Linear bridging when latent_dim ≠ d_model | `src/dit.py:DiT` |
+| **~Parameter count** | **~180-250M** (depends on config) | `DiT.num_params()` |
 
 ### 12.7 Diffusion Scheduler
 
@@ -930,14 +1089,21 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | Training noise prior | LogNormal | `src/scheduler.py:lognormal_sigma` |
 | n_sample_steps | **30** | `src/train.py:TrainConfig` |
 
-### 12.5 Dataset
+### 12.8 Dataset
 
 | Parameter | Value | Source |
 |---|---|---|
-| CLIP_SECONDS | 10.0 | `src/dataset.py` |
-| CLIP_SAMPLES | 240 000 | `src/dataset.py` |
-| MAX_CLIPS (per song cap) | 128 | `src/dataset.py` |
-| LM_N_CODEBOOKS | 6 | `src/encode.py` |
+| Audio directory | `instrumentals/` | `src/dataset.py:AUDIO_DIR` |
+| Cache directory | `data/encoded_cache/` | `src/dataset.py:CACHE_DIR` |
+| Cache format | `cache.bin` (int16 memmap) + `cache.index.json` | `src/dataset.py:precompute_cache` |
+| Max song length | 600 s | `src/dataset.py:MAX_SECONDS` |
+| Min RMS threshold | 0.01 | `src/dataset.py:MIN_RMS` |
+| Chunk encoding size | 30 s | `src/dataset.py:CHUNK_SECONDS` |
+| LM bandwidth | 6.0 | `src/dataset.py:LM_BANDWIDTH` |
+| LM_N_CODEBOOKS | 4 | `src/encode.py` |
+| Sample lengths | (600, 750, 1050) frames = 8–14 s | `src/dataset.py:SUPPORTED_LENGTHS` |
+| Sampling strategy | RMS²-weighted song selection + random position | `src/dataset.py:AudioCodeDataset` |
+| Batch strategy | `UniformLengthBatchSampler` — shared length per batch | `src/dataset.py:UniformLengthBatchSampler` |
 
 ---
 
@@ -945,23 +1111,23 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 
 ### Strengths
 
-- **Modern MusicGen-inspired design.** Parallel codebook heads, shared vocabulary, RoPE, pre-RMSNorm, GQA, SwiGLU, and DAC integration.
-- **Efficient sequence length.** Parallel heads keep sequence length = frame count (750 for 10 s), unlike delay-pattern's n_q× expansion.
-- **Multiple training backends.** AR (single), coarse-to-fine AR (two-stage), latent autoencoder (AE), and diffusion Transformer (DiT) — all sharing the same DAC tokenizer and data pipeline.
+- **MusicGen-style delay pattern.** Single causal LM head approximates the joint codebook distribution exactly, avoiding the approximation error of parallel heads.
+- **Small and fast.** ~42.5M params, 10 layers, fast enough for real-time beam search on a single consumer GPU.
+- **Multiple training backends.** AR via delay-pattern LM (single), coarse-to-fine AR (two-stage, legacy), latent autoencoder (AE), and diffusion Transformer (DiT) — all sharing the same DAC tokenizer and data pipeline.
 - **Production-style training.** EMA with restored weights, step-based resume (handles `_orig_mod` prefixes), periodic checkpointing + eval + sample generation, CSV logging.
 - **Modern GPU path.** GQA + `F.scaled_dot_product_attention` (Flash) + bf16 + `torch.compile`.
 - **Sampling correctness.** KV-cache generation produces bit-identical results to re-feeding (verified at T=0).
 - **Diffusion in latent space.** DiT operates on compressed latents from the frozen AE, enabling high-quality generation with fewer diffusion steps (DPM++ 2M Karras).
-- **Benchmarks for diagnosis.** GPU-occupancy and overhead-vs-compute profiling scripts.
+- **Benchmarks for diagnosis.** Single-clip overfit tests and profiling scripts.
 
 ### Limitations
 
 - **Unconditional.** No text, genre, tempo, or structure conditioning. Outputs are random draws from the aggregate distribution.
 - **Limited dataset diversity.** The model's quality depends on the instrumentals dataset available.
+- **Fixed flat sequence length.** Delay-pattern expands sequence by ~4× (from 750 frames to 3012 tokens for 10 s), limiting maximum duration at `max_seq_len=8192` to ~27 s.
 - **Untied lm_head.** Weights are untied from token embedding (controlled by `tie_weights` toggle).
 - **No objective audio quality metric.** Quality assessed via cross-entropy loss and manual listening only — no FAD, VISQOL, or PESQ.
 - **Single-GPU only.** No DDP/FSDP support (by design).
-- **Delay-pattern code is legacy.** `src/delay_pattern.py` exists but is not used in the training or generation path. Imported only for tools/round-trip scripts.
 - **Diffusion requires two models.** DiT generation requires both a trained DiT checkpoint and a frozen AE checkpoint, adding complexity to deployment.
 
 ---
@@ -972,8 +1138,8 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 |---|---|
 | `src/encode.py` | Stage A: DAC load/encode/decode/save wrapper |
 | `src/augment.py` | Waveform augmentation (pitch shift, time stretch, EQ) |
-| `src/delay_pattern.py` | Legacy delay-pattern functions (not in training/generation path) |
-| `src/model.py` | Stage B: Transformer LM (RMSNorm, RoPE, GQA attention, SwiGLU FFN, parallel codebook heads), FineAudioLM, CoarseToFineAudioLM |
+| `src/delay_pattern.py` | Delay-pattern codebook interleaving (`build_delay_input`, `flat_to_codes`, `build_delay_loss_mask`) |
+| `src/model.py` | Stage B: Transformer LM (RMSNorm, RoPE, GQA, SwiGLU, delay-pattern single-token AudioLM), plus legacy `_LegacyParallelAudioLM`, `FineAudioLM`, `CoarseToFineAudioLM` |
 | `src/latent_ae.py` | Stage C: Latent autoencoder (Conv1d ResBlocks, downsample/upsample, KL loss) |
 | `src/dit.py` | Stage D: Diffusion Transformer (AdaLN-zero, bidirectional GQA, sinusoidal timestep embedding) |
 | `src/scheduler.py` | EDM noise schedule, Karras sigmas, LogNormal sampling, DPM++ 2M sampler |
@@ -986,4 +1152,5 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | `src/gui/audio_io.py` | tensor↔numpy + save_wav helpers |
 | `plot_training.py` | Loss/LR plotting from CSV logs |
 | `plot_loss.py` | Per-codebook loss plotting |
+| `gen_test.py` | Interactive generation test script |
 | `architecture.md` | This document |

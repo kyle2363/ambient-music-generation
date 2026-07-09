@@ -61,7 +61,8 @@ def test_precompute_cache_full_song(monkeypatch, tmp_path):
     assert "rms" in index["songs"][0], "expected rms in song entry"
 
     ds = AudioCodeDataset(str(cache_dir))
-    clip = ds[0]
+    clip, artist_id = ds[0]
+    assert isinstance(artist_id, int)
     assert clip.ndim == 2, f"expected 2-D, got shape {tuple(clip.shape)}"
     assert clip.dtype == torch.long
     assert clip.shape[-1] == LM_N_CODEBOOKS, \

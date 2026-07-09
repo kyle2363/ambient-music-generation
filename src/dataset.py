@@ -28,12 +28,75 @@ from .encode import (
 # ============================================================================
 #  Configuration constants
 # ============================================================================
-AUDIO_DIR: str = "instrumentals"
+AUDIO_DIR: str = "train_data"
 CACHE_DIR: str = "data/encoded_cache"
 MIN_RMS: float = 0.01
 MAX_SECONDS: int = 600
 CHUNK_SECONDS: int = 30
 LM_BANDWIDTH: float = 6.0
+
+UNKNOWN_ARTIST: str = "__unknown__"
+
+
+def extract_artist_name(f_audio: Path) -> str:
+    """Extract artist name from filepath.
+    
+    Only files under a parent dir containing 'dreamscape' use the
+    ``Artist - Title (info).ext`` filename pattern.
+    All other files are marked as ``UNKNOWN_ARTIST``.
+    """
+    parent = f_audio.parent.name.lower()
+    if "dreamscape" in parent:
+        name = f_audio.stem
+        if " - " in name:
+            return name.split(" - ")[0].strip()
+    return UNKNOWN_ARTIST
+
+
+def build_artist_map(
+    audio_dir: str | Path = AUDIO_DIR,
+    cache_dir: str | Path = CACHE_DIR,
+) -> None:
+    """Scan *audio_dir* and write ``artist_map.json`` to *cache_dir*.
+    
+    Uses the same MD5 stem as ``precompute_cache`` so the map keys
+    match ``cache.index.json`` stems.
+    Idempotent -- existing stems are skipped.  Files without a `` - `` 
+    pattern in ``dreamscape`` subdirs are skipped (not written to map,
+    treated as unconditioned by the dataset).
+    """
+    import hashlib
+    import json
+
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    map_path = cache_dir / "artist_map.json"
+
+    existing: dict[str, str] = {}
+    if map_path.exists():
+        with open(map_path) as fh:
+            existing = json.load(fh)
+
+    files = sorted(Path(audio_dir).rglob("*"))
+    files = [f for f in files
+             if f.suffix.lower() in {".mp3", ".wav", ".flac", ".ogg", ".aac", ".opus"}]
+
+    new_entries: dict[str, str] = {}
+    for f in files:
+        h = hashlib.md5(str(f).encode()).hexdigest()[:16]
+        if h in existing:
+            continue
+        artist = extract_artist_name(f)
+        if artist != UNKNOWN_ARTIST:
+            new_entries[h] = artist
+
+    if new_entries:
+        existing.update(new_entries)
+        with open(map_path, "w") as fh:
+            json.dump(existing, fh, indent=2)
+        print(f"artist_map: {len(new_entries)} new entries ({len(existing)} total)")
+    else:
+        print("artist_map: up to date")
 
 
 # ============================================================================
@@ -226,6 +289,7 @@ class AudioCodeDataset(Dataset):
         self.cache_dir = Path(cache_dir)
         bin_path = self.cache_dir / "cache.bin"
         idx_path = self.cache_dir / "cache.index.json"
+        map_path = self.cache_dir / "artist_map.json"
 
         assert bin_path.exists() and idx_path.exists(), (
             f"cache not found under {cache_dir}; run `python -m src.dataset` first"
@@ -242,14 +306,28 @@ class AudioCodeDataset(Dataset):
             shape=(total_frames, self._n_q),
         )
 
-        # Build song list: each entry has (offset, T, rms).
+        # ---- artist map ----
+        stem_to_artist: dict[str, str] = {}
+        if map_path.exists():
+            with open(map_path) as fh:
+                stem_to_artist = json.load(fh)
+        all_artist_names = sorted({UNKNOWN_ARTIST} | set(stem_to_artist.values()))
+        self._artist_to_id = {name: i for i, name in enumerate(all_artist_names)}
+        self._id_to_artist = {i: name for name, i in self._artist_to_id.items()}
+        self._stem_to_artist = stem_to_artist
+        self.num_artists = len(all_artist_names)
+
+        # Build song list: each entry has (offset, T, rms, artist_id).
         songs_raw = []
         for e in all_songs:
+            stem = e["stem"]
+            artist_name = stem_to_artist.get(stem, UNKNOWN_ARTIST)
             songs_raw.append({
-                "stem": e["stem"],
+                "stem": stem,
                 "offset": int(e["offset"]),
                 "T": int(e["T"]),
                 "rms": float(e.get("rms", 1.0)),
+                "artist_id": self._artist_to_id[artist_name],
             })
 
         # ---- train/val split (by song) ----
@@ -295,9 +373,10 @@ class AudioCodeDataset(Dataset):
     def __len__(self) -> int:
         return len(self._songs) * 64
 
-    def __getitem__(self, _idx: int) -> torch.Tensor:
+    def __getitem__(self, _idx: int) -> tuple[torch.Tensor, int]:
         song = self._rng.choices(self._songs, weights=self._song_weights, k=1)[0]
         off, T_total = song["offset"], song["T"]
+        artist_id = int(song["artist_id"])
 
         if self.batch_target_length is not None:
             target_frames = self.batch_target_length
@@ -318,7 +397,7 @@ class AudioCodeDataset(Dataset):
             pad = torch.full((target_frames - T_total, self._n_q), CODEBOOK_SIZE, dtype=torch.long)
             codes = torch.cat([codes, pad], dim=0)
 
-        return codes
+        return codes, artist_id
 
 
 # ============================================================================
@@ -366,19 +445,22 @@ class UniformLengthBatchSampler:
 #  Collate function (padding + attention mask)
 # ============================================================================
 def collate_fn(
-    batch: list[torch.Tensor],
+    batch: list[tuple[torch.Tensor, int]],
     pad_token: int = 1024,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B = len(batch)
-    T_max = max(t.shape[0] for t in batch)
-    n_q = batch[0].shape[1]
-    device = batch[0].device
+    tokens_list = [item[0] for item in batch]
+    artist_ids = [item[1] for item in batch]
+    T_max = max(t.shape[0] for t in tokens_list)
+    n_q = tokens_list[0].shape[1]
+    device = tokens_list[0].device
     tokens = torch.full((B, T_max, n_q), pad_token, dtype=torch.long, device=device)
     mask = torch.zeros((B, T_max), dtype=torch.bool, device=device)
-    for i, t in enumerate(batch):
+    for i, t in enumerate(tokens_list):
         tokens[i, :t.shape[0], :] = t
         mask[i, :t.shape[0]] = True
-    return tokens, mask
+    artist_ids_t = torch.tensor(artist_ids, dtype=torch.long, device=device)
+    return tokens, mask, artist_ids_t
 
 
 # ============================================================================
@@ -397,7 +479,13 @@ def _cli() -> None:
     parser.add_argument("--bandwidth", type=float, default=LM_BANDWIDTH)
     parser.add_argument("--device", type=str,
                         default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--build-artist-map", action="store_true",
+                        help="Scan audio_dir and write artist_map.json (no encoding)")
     args = parser.parse_args()
+
+    if args.build_artist_map:
+        build_artist_map(audio_dir=args.audio_dir, cache_dir=args.cache_dir)
+        return
 
     precompute_cache(
         audio_dir=args.audio_dir,

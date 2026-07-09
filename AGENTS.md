@@ -1,33 +1,35 @@
 # AGENTS.md
 
 Mini audio-generation model: DAC tokenizer (frozen) + multiple training backends
-(parallel-codebook AR, coarse-to-fine AR, latent autoencoder, diffusion Transformer).
+(delay-pattern AR, coarse-to-fine AR, latent autoencoder, diffusion Transformer).
 Single Python package, single consumer GPU (RTX 5080 / CUDA 12.6). All commands
 below run from the repo root on Windows.
 
-## Trust the code, not the docs
+## Architecture (single mode)
 
-The top docstrings of `src/dataset.py` and `src/generate.py`, and the `encodec`
-line in `requirements.txt` describe an **earlier, rejected design** (delay-pattern-
-flatten token stream, `n_q=9`, `d_model=512`, ~24M params). They do **not** match
-the running code. Trust `src/` as the source of truth. The single authoritative
-architecture reference is `architecture.md`.
-
-Actual architecture (verified in `src/`):
-- Codec is **DAC** 24 kHz mono, `LM_N_CODEBOOKS = 6` codebooks
+- Codec is **DAC** 24 kHz mono, `LM_N_CODEBOOKS = 4` codebooks
   (`src/encode.py:21`). Frame rate 75 Hz, vocab 1024 (+1 → `CODEBOOK_SIZE=1024`
   is also the BOS/PAD id).
-- LM uses **parallel codebook heads**, not delay-pattern flattening:
-  input `[B, T, n_codebooks]`, embeddings summed `/sqrt(n_q)`, output
-  `[B, T, n_codebooks, vocab_size]`. `src/delay_pattern.py` is imported only
-  with `# noqa` "for tools/round-trip scripts" and is **not** in the
-  train/generate path.
-- `ModelConfig` defaults (`src/model.py`): `d_model=768`, `n_heads=12`,
-  `n_kv_heads=4` (GQA), `n_layers=8`, `d_ff=3072`, `dropout=0.05`,
+- LM uses **delay-pattern single-token** flat token stream (MusicGen-style):
+  input `[B, T_flat]`, output `[B, T_flat, vocab_size]`, with per-slot
+  `delay_emb` indicating which codebook slot each position belongs to.
+  `src/delay_pattern.py` is on the training/generation path (`src/train.py`,
+  `src/generate.py`).
+- `ModelConfig` defaults (`src/model.py`): `d_model=576`, `n_heads=12`,
+  `n_kv_heads=4` (GQA), `n_layers=10`, `d_ff=2816`, `dropout=0.05`,
   `max_seq_len=8192`, untied `lm_head`, RMSNorm, RoPE, SwiGLU.
-- Four training modes (`src/train.py --mode`): `single` (AR),
-  `two_stage` (coarse→fine AR), `ae` (latent autoencoder),
-  `diffusion` (DiT in latent space).
+- **Artist conditioning** (`num_artists`, `artist_emb`): learned embedding added
+  to token + delay embeddings at all positions. 274 artists (273 from dreamscape
+  `Artist - Title` filenames + 1 unknown). CFG dropout (10% → null/unknown)
+  during training enables classifier-free guidance at inference.
+- **BOS fix**: position 0 of the initial context (which becomes cb0's first
+  decoded frame) is seeded with `CODEBOOK_SIZE // 2` instead of the out-of-range
+  `CODEBOOK_SIZE` to avoid a silent clamp-to-1023.
+- Four training modes (`src/train.py --mode`): `single` (delay-pattern AR),
+  `two_stage` (legacy coarse→fine parallel-head AR),
+  `ae` (latent autoencoder), `diffusion` (DiT in latent space).
+- Two-stage mode uses `CoarseToFineAudioLM` (wrapping `_LegacyParallelAudioLM`),
+  kept for backward compatibility with old checkpoints.
 
 ## Setup
 
@@ -44,8 +46,10 @@ Always invoke via the project venv interpreter so imports resolve:
 `.\.venv\Scripts\python.exe -m <module>`.
 
 - Precompute code cache (needed before training/dataset tests):
-  `python -m src.dataset --audio_dir instrumentals --cache_dir data/encoded_cache --max_clips 128 --augment 0 --device cuda`
-- Train:
+  `python -m src.dataset --audio_dir instrumentals --cache_dir data/encoded_cache --max_seconds 600 --bandwidth 6.0 --device cuda`
+- Build artist map (extracts Artist - Title from dreamscape filenames; needed for artist conditioning):
+  `python -m src.dataset --build-artist-map --audio_dir train_data`
+- Train (with artist conditioning — requires artist_map.json in cache_dir):
   `python -m src.train --batch_size 8 --grad_accum 4 --max_steps 50000 --lr 3e-4 --out_dir checkpoints [--resume path.pt] [--no-compile]`
 - Train two-stage (coarse→fine):
   `python -m src.train --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --max_steps 50000`
@@ -53,8 +57,8 @@ Always invoke via the project venv interpreter so imports resolve:
   `python -m src.train --mode ae --ae_latent_dim 1024 --ae_downsample 2 --max_steps 50000`
 - Train diffusion (DiT, requires frozen AE checkpoint):
   `python -m src.train --mode diffusion --ae_checkpoint checkpoints_ae/lm_best.pt --max_steps 20000`
-- Generate from a checkpoint:
-  `python -m src.generate --checkpoint checkpoints/lm_best.pt --out out.wav --seconds 10 --temperature 1.0 --top_p 0.9 --top_k 0 [--seed N] [--use_ema] [--device cuda]`
+- Generate from a checkpoint (with optional artist conditioning + CFG):
+  `python -m src.generate --checkpoint checkpoints/lm_best.pt --out out.wav --seconds 10 --temperature 1.0 --top_p 0.9 --top_k 0 [--seed N] [--use_ema] [--device cuda] [--artist "Artist Name"] [--guidance_scale 3.0]`
 - Generate from diffusion checkpoint:
   `python -m src.generate --checkpoint checkpoints_dit/lm_best.pt --ae_checkpoint checkpoints_ae/lm_best.pt --n_steps 30 --out out.wav`
 - Codec round-trip CLI:
@@ -73,8 +77,13 @@ CLI defaults differ from `TrainConfig` dataclass defaults: CLI
   "default" is intentional — "reduce-overhead" breaks on variable seq lengths.
 - `DataLoader(num_workers=2, prefetch_factor=2)`. Train split `drop_last=True`.
 - EMA on (`ema_decay=0.999`); `label_smooth=0.05`; `save_every=2000`;
-  `eval_every=1000`; `val_size=336`; `max_steps=50000`; `warmup_steps=2000`;
-  cosine LR from `3e-4` to `0.1×` floor; grad clip `max_norm=1.0`.
+  `eval_every=1000`; `val_size=336`; `eval_max_batches=50`; `max_steps=50000`; `warmup_steps=2000`;
+  `eval_seconds=6.0`; cosine LR from `3e-4` to `0.1×` floor; grad clip `max_norm=1.0`.
+- `codebook_weights` default: `(0.8, 0.9, 1.0, 1.1)` (4 values, one per codebook).
+- **Artist conditioning**: `artist_emb.weight` added to model; CFG dropout (10%
+  → null) during training. Artist map (`artist_map.json`) in `CACHE_DIR`.
+  `train_step()` accepts `artist_ids` tensor; dataset yields `(codes, artist_id)`.
+  Old checkpoints loaded with `strict=False` (missing `artist_emb.weight` initted fresh).
 - Checkpoint dict keys: `model`, `ema_model` (if EMA), `step`, `val_loss`,
   `config` (a `TrainConfig`). Resumed state dicts may carry the `_orig_mod.`
   prefix from `torch.compile`; resume code strips it.
@@ -130,10 +139,11 @@ Key source files:
 - `src/latent_ae.py` — LatentAE (continuous latent autoencoder)
 - `src/dit.py` — DiT (Diffusion Transformer for latent space)
 - `src/scheduler.py` — EDM noise schedule, DPM++ 2M sampler
-- `src/dataset.py` — precompute cache + AudioCodeDataset
+- `src/dataset.py` — precompute cache + AudioCodeDataset + artist map extraction
 - `src/train.py` — training loop (4 modes: single, two_stage, ae, diffusion)
-- `src/generate.py` — AR sampling + diffusion sampling + DAC decode
+- `src/generate.py` — AR sampling (with CFG) + diffusion sampling + DAC decode
 - `src/reconstruct.py` — AE reconstruction comparison CLI
 - `src/augment.py` — waveform augmentation (pitch shift, time stretch, EQ)
 - `plot_training.py` — loss/LR plotting from CSV logs
 - `plot_loss.py` — per-codebook loss plotting
+- `gen_test.py` — interactive generation test script

@@ -5,10 +5,12 @@ from pathlib import Path
 import gradio as gr
 
 from .inference import (
+    get_artist_list,
     get_available_checkpoints,
     get_available_ae_checkpoints,
     detect_checkpoint_type,
     load_checkpoint,
+    resolve_artist_name,
     run_generate,
     run_diffusion_generate,
 )
@@ -100,6 +102,21 @@ def build_ui() -> gr.Blocks:
                         1, 6, value=6, step=1,
                         label="Codebooks to decode",
                         info="First N codebooks to keep (lower = less high-freq noise). All 6 are always sampled; only the selected prefix is decoded."
+                    )
+                    artist_names = get_artist_list()
+                    artist_dd = gr.Dropdown(
+                        label="Artist (conditioning)",
+                        choices=artist_names if artist_names else ["(none available)"],
+                        value=None,
+                        allow_custom_value=True,
+                        filterable=True,
+                        interactive=True,
+                        info="Artist name for conditional generation. Requires a model trained with artist conditioning."
+                    )
+                    guidance_slider = gr.Slider(
+                        1.0, 10.0, value=3.0, step=0.5,
+                        label="Guidance scale",
+                        info=">1 enables classifier-free guidance (CFG). Higher = stronger artist adherence. 1 = unconditional."
                     )
 
                 # --- Diffusion-specific controls ---
@@ -203,6 +220,8 @@ def build_ui() -> gr.Blocks:
             top_p,
             rep_penalty,
             n_decode_codebooks,
+            artist_name,
+            guidance_scale,
             n_steps,
             latent_scale,
             seed,
@@ -240,6 +259,9 @@ def build_ui() -> gr.Blocks:
                         device=device,
                     )
                 else:
+                    artist_id = resolve_artist_name(artist_name)
+                    if artist_id is not None:
+                        print(f"artist '{artist_name}' → id {artist_id}")
                     wav_np = run_generate(
                         model,
                         seconds=seconds,
@@ -250,15 +272,18 @@ def build_ui() -> gr.Blocks:
                         device=device,
                         rep_penalty=rep_penalty,
                         n_decode_codebooks=n_decode_codebooks,
+                        artist_id=artist_id,
+                        guidance_scale=guidance_scale,
                     )
             except Exception as e:
                 return None, f"Generation failed: {e}"
 
             progress(1.0, desc="Done!")
+            artist_tag = f", artist={artist_name}" if artist_name else ""
             msg = (
                 f"Generated {seconds}s on {device} "
                 f"({wav_np.shape[0]} samples, "
-                f"seed={seed if seed is not None else 'random'})"
+                f"seed={seed if seed is not None else 'random'}{artist_tag})"
             )
             return (SAMPLE_RATE, wav_np), msg
 
@@ -273,6 +298,8 @@ def build_ui() -> gr.Blocks:
                 topp_slider,
                 rep_penalty_slider,
                 codebook_slider,
+                artist_dd,
+                guidance_slider,
                 n_steps_slider,
                 latent_scale_slider,
                 seed_input,

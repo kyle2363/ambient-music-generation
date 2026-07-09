@@ -183,11 +183,16 @@ def train_step(
     mask: torch.Tensor,
     pad_token: int,
     label_smooth: float,
+    artist_ids: torch.Tensor | None = None,
+    cfg_dropout_prob: float = 0.1,
     codebook_weights: tuple | None = None,
 ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-    """​Delay-pattern training step.
+    """​Delay-pattern training step with CFG artist conditioning.
 
     tokens: [B, T, n_q] — parallel codes.
+    artist_ids: [B] long tensor of artist IDs, or None.
+    cfg_dropout_prob: probability of dropping to null conditioning (default 0.1).
+
     Builds the flat delay input, feeds through model, computes CE loss
     ignoring pad positions in the target.
 
@@ -196,12 +201,18 @@ def train_step(
     """
     B, T, n_q = tokens.shape
 
+    # CFG dropout: randomly replace artist_ids with null (0)
+    if artist_ids is not None and cfg_dropout_prob > 0:
+        drop_mask = torch.rand(B, device=tokens.device) < cfg_dropout_prob
+        artist_ids = artist_ids.clone()
+        artist_ids[drop_mask] = 0
+
     # Build flat delay sequence [B, (T + n_q - 1) * n_q]
     # tokens is [B, T, n_q]; build_delay_input expects [B, n_q, T]
     codes = tokens.transpose(1, 2)
     flat = build_delay_input(codes, pad_token)
 
-    logits = model(flat[:, :-1])
+    logits = model(flat[:, :-1], artist_ids=artist_ids)
     tgt = flat[:, 1:]
 
     # Mask out pad positions in the target
@@ -465,7 +476,14 @@ def train(config: TrainConfig) -> None:
         )
         raw_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
     else:
-        raw_model = AudioLM(ModelConfig()).to(device)
+        num_artists = 1
+        _map_path = Path(CACHE_DIR) / "artist_map.json"
+        if _map_path.exists():
+            import json as _json
+            with open(_map_path) as _fh:
+                _am = _json.load(_fh)
+            num_artists = len(set(_am.values())) + 1
+        raw_model = AudioLM(ModelConfig(num_artists=num_artists)).to(device)
 
     if config.mode == "diffusion":
         n_cb = LM_N_CODEBOOKS
@@ -519,7 +537,9 @@ def train(config: TrainConfig) -> None:
             sd = ckpt["model"]
             if any(k.startswith("_orig_mod.") for k in sd):
                 sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
-            raw_model.load_state_dict(sd)
+            missing, unexpected = raw_model.load_state_dict(sd, strict=False)
+            if missing:
+                print(f"  init missing keys in resumed model: {missing}")
         resume_step = ckpt.get("step", 0)
         best_val_loss = ckpt.get("val_loss", float("inf"))
         print(f"resumed from {config.resume} at step {resume_step} (val_loss={best_val_loss:.4f})")
@@ -596,12 +616,14 @@ def train(config: TrainConfig) -> None:
         elif config.mode == "two_stage":
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
-            ema_model = AudioLM(ModelConfig()).to(device)
+            ema_model = AudioLM(ModelConfig(num_artists=num_artists)).to(device)
         if config.resume and "ema_model" in ckpt:
             ema_sd = ckpt["ema_model"]
             if any(k.startswith("_orig_mod.") for k in ema_sd):
                 ema_sd = {k.replace("_orig_mod.", "", 1): v for k, v in ema_sd.items()}
-            ema_model.load_state_dict(ema_sd)
+            missing, unexpected = ema_model.load_state_dict(ema_sd, strict=False)
+            if missing:
+                print(f"  init missing keys in ema model: {missing}")
         else:
             ema_model.load_state_dict(raw_model.state_dict())
         ema_model.eval()
@@ -625,11 +647,12 @@ def train(config: TrainConfig) -> None:
         running_per_cb: list[torch.Tensor] | None = None
         for _ in range(config.grad_accum):
             try:
-                tokens, mask = next(loader_iter)
+                tokens, mask, artist_ids = next(loader_iter)
             except StopIteration:
                 loader_iter = iter(train_loader)
-                tokens, mask = next(loader_iter)
+                tokens, mask, artist_ids = next(loader_iter)
             tokens, mask = tokens.to(device), mask.to(device)
+            artist_ids = artist_ids.to(device)
 
             # Mark the CUDA-graph step boundary before every forward so the
             # reduce-overhead compiler mode can replay the graph per iteration
@@ -663,6 +686,7 @@ def train(config: TrainConfig) -> None:
                     loss, per_cb = train_step(model, tokens, mask,
                                             pad_token=CODEBOOK_SIZE,
                                             label_smooth=config.label_smooth,
+                                            artist_ids=artist_ids,
                                             codebook_weights=config.codebook_weights)
                     if running_per_cb is None:
                         running_per_cb = [torch.zeros_like(x) for x in per_cb]
@@ -747,9 +771,10 @@ def train(config: TrainConfig) -> None:
 
             val_loss_total = 0.0
             val_batches = 0
-            for val_tokens, val_mask in val_loader:
+            for val_tokens, val_mask, val_artist_ids in val_loader:
                 val_tokens = val_tokens.to(device)
                 val_mask = val_mask.to(device)
+                val_artist_ids = val_artist_ids.to(device)
                 with torch.no_grad():
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=config.bf16):
                         if config.mode == "diffusion":
@@ -778,7 +803,7 @@ def train(config: TrainConfig) -> None:
                             val_codes = val_tokens.transpose(1, 2)
                             flat_inp = build_delay_input(val_codes, CODEBOOK_SIZE)
                             flat_tgt = build_delay_input(val_codes, CODEBOOK_SIZE)
-                            logits = eval_model(flat_inp[:, :-1])
+                            logits = eval_model(flat_inp[:, :-1], artist_ids=val_artist_ids)
                             tgt = flat_tgt[:, 1:]
                             tgt = tgt.masked_fill(tgt == CODEBOOK_SIZE, CODEBOOK_SIZE)
                             vloss = F.cross_entropy(

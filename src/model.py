@@ -31,6 +31,7 @@ class ModelConfig:
     max_seq_len: int = 8192
     rope_theta: float = 10000.0
     tie_weights: bool = False
+    num_artists: int = 1
 
     @staticmethod
     def small() -> "ModelConfig":
@@ -221,6 +222,7 @@ class AudioLM(nn.Module):
                                      config.rope_theta, config.max_seq_len)
         self.token_emb = nn.Embedding(config.vocab_size, config.d_model)
         self.delay_emb = nn.Embedding(config.n_codebooks, config.d_model)
+        self.artist_emb = nn.Embedding(config.num_artists, config.d_model)
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList([
             TransformerBlock(config, self.rope) for _ in range(config.n_layers)
@@ -234,13 +236,15 @@ class AudioLM(nn.Module):
     #  Transformer body
     # -----------------------------------------------------------------------
     def body_forward(self, tokens: torch.Tensor,
-                     past_kvs: list | None = None
+                     past_kvs: list | None = None,
+                     artist_ids: torch.Tensor | None = None,
                      ) -> torch.Tensor | tuple[torch.Tensor, list]:
         """Run transformer body (embed + blocks + ln_f).
 
         Args:
             tokens: [B, T] flat token IDs.
             past_kvs: optional list of per-block (k, v) tuples for KV-cache.
+            artist_ids: optional [B] long tensor of artist IDs for conditioning.
 
         Returns:
             ``h`` [B, T, d_model] when *past_kvs* is None, or
@@ -254,6 +258,8 @@ class AudioLM(nn.Module):
             x = self.token_emb(tokens)       # [B, T_new, d_model]
             slot_ids = (past_len + torch.arange(T_new, device=tokens.device)) % self.n_codebooks
             x = x + self.delay_emb(slot_ids)
+            if artist_ids is not None:
+                x = x + self.artist_emb(artist_ids).unsqueeze(1)
             x = self.drop(x)
             cos_full, sin_full = self.rope(past_len + T_new, x.device)
             cos = cos_full[past_len:past_len + T_new]
@@ -268,6 +274,8 @@ class AudioLM(nn.Module):
         x = self.token_emb(tokens)       # [B, T, d_model]
         slot_ids = torch.arange(tokens.size(1), device=tokens.device) % self.n_codebooks
         x = x + self.delay_emb(slot_ids)
+        if artist_ids is not None:
+            x = x + self.artist_emb(artist_ids).unsqueeze(1)
         x = self.drop(x)
         cos, sin = self.rope(tokens.size(1), x.device)
         for block in self.blocks:
@@ -279,12 +287,14 @@ class AudioLM(nn.Module):
     # -----------------------------------------------------------------------
     def forward(self, tokens: torch.Tensor,
                 past_kvs: list | None = None,
+                artist_ids: torch.Tensor | None = None,
                 ) -> torch.Tensor | tuple[torch.Tensor, list]:
         if past_kvs is not None:
-            h, present_kvs = self.body_forward(tokens, past_kvs=past_kvs)
+            h, present_kvs = self.body_forward(tokens, past_kvs=past_kvs,
+                                                artist_ids=artist_ids)
             logits = self.lm_head(h)
             return logits, present_kvs
-        h = self.body_forward(tokens)
+        h = self.body_forward(tokens, artist_ids=artist_ids)
         logits = self.lm_head(h)
         return logits
 
