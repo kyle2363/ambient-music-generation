@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from .model import AudioLM, ModelConfig, CoarseToFineAudioLM
+from .model import AudioLM, ModelConfig, CoarseToFineAudioLM, infer_model_config_from_sd
 from .dit import DiT, DiTConfig
 from .latent_ae import LatentAE, LatentAEConfig
 from .delay_pattern import flat_to_codes
@@ -568,7 +568,10 @@ def _cli() -> None:
             n_fine = max(int(k.split(".")[1]) for k in fine_lm_keys) + 1
         else:
             n_fine = config.fine_codebooks if hasattr(config, "fine_codebooks") else 4
-        coarse_cfg = ModelConfig(n_codebooks=n_coarse)
+        coarse_cfg_kwargs = infer_model_config_from_sd(ckpt.get("coarse", {}))
+        coarse_cfg_kwargs.pop("n_codebooks", None)
+        coarse_cfg_kwargs.pop("num_artists", None)
+        coarse_cfg = ModelConfig(n_codebooks=n_coarse, **coarse_cfg_kwargs)
         fine_cfg = ModelConfig(
             n_codebooks=n_fine,
             d_model=coarse_cfg.d_model,
@@ -607,15 +610,11 @@ def _cli() -> None:
             model_sd = {k.replace("_orig_mod.", "", 1): v for k, v in model_sd.items()}
         # Detect checkpoint type: delay-pattern vs parallel-head
         if "delay_emb.weight" in model_sd:
-            # Infer num_artists from checkpoint if possible
-            na = 1
-            if "artist_emb.weight" in model_sd:
-                na = model_sd["artist_emb.weight"].shape[0]
-            model = AudioLM(ModelConfig(num_artists=na)).to(args.device)
+            cfg_kwargs = infer_model_config_from_sd(model_sd)
+            model = AudioLM(ModelConfig(**cfg_kwargs)).to(args.device)
         else:
-            n_cb = max(int(k.split(".")[1]) for k in model_sd
-                       if k.startswith("token_emb.")) + 1
-            cfg = ModelConfig(n_codebooks=n_cb)
+            cfg_kwargs = infer_model_config_from_sd(model_sd)
+            cfg = ModelConfig(**cfg_kwargs)
             model = _LegacyParallelAudioLM(cfg).to(args.device)
         model.load_state_dict(model_sd, strict=False)
         model.eval()
@@ -630,7 +629,11 @@ def _cli() -> None:
             import json as _json
             with open(_map_path) as _fh:
                 _am = _json.load(_fh)
-            _all_names = sorted({"__unknown__"} | set(_am.values()))
+            _all_names = {"__unknown__"}
+            for _v in _am.values():
+                _artists = _v if isinstance(_v, list) else [_v]
+                _all_names.update(_artists)
+            _all_names = sorted(_all_names)
             _name_to_id = {n: i for i, n in enumerate(_all_names)}
             artist_id = _name_to_id.get(args.artist)
             if artist_id is None:

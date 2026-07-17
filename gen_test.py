@@ -22,8 +22,9 @@ torch.serialization.add_safe_globals([_TrainConfig,
                                       (_TrainConfig, "__main__.TrainConfig")])
 setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", _TrainConfig)
 
-from src.model import AudioLM, ModelConfig
-from src.generate import generate_audio, _sample_one_frame
+from src.model import AudioLM, ModelConfig, infer_model_config_from_sd
+from src.generate import generate_audio, _sample_logits
+from src.delay_pattern import build_delay_input, flat_to_codes
 from src.encode import (
     encode_audio, decode_audio, save_audio, load_audio,
     CODEBOOK_SIZE, LM_N_CODEBOOKS, FRAME_RATE, SAMPLE_RATE,
@@ -61,21 +62,15 @@ def find_audio_files(root: str) -> list[Path]:
 
 def load_model(path: str) -> AudioLM:
     ckpt = torch.load(path, map_location=DEVICE, weights_only=False)
-    model = AudioLM(ModelConfig()).to(DEVICE)
 
     use_ema = "ema_model" in ckpt
-    if use_ema:
-        sd = ckpt["ema_model"]
-        if any(k.startswith("_orig_mod.") for k in sd):
-            sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
-        missing, unexpected = model.load_state_dict(sd, strict=False)
-        src = "EMA"
-    else:
-        sd = ckpt["model"]
-        if any(k.startswith("_orig_mod.") for k in sd):
-            sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
-        missing, unexpected = model.load_state_dict(sd, strict=False)
-        src = "raw"
+    sd = ckpt["ema_model"] if use_ema else ckpt["model"]
+    if any(k.startswith("_orig_mod.") for k in sd):
+        sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
+
+    cfg_kwargs = infer_model_config_from_sd(sd)
+    model = AudioLM(ModelConfig(**cfg_kwargs)).to(DEVICE)
+    missing, unexpected = model.load_state_dict(sd, strict=False)
     if missing:
         print(f"  Warning: missing keys: {missing}")
     if unexpected:
@@ -83,7 +78,7 @@ def load_model(path: str) -> AudioLM:
     model.eval()
     train_cfg = ckpt.get("config", None)
     val_loss = getattr(train_cfg, 'val_loss', None) if hasattr(train_cfg, 'val_loss') else ckpt.get('val_loss', '?')
-    print(f"  Model loaded from {src} weights (step={ckpt.get('step','?')}, val_loss={val_loss})")
+    print(f"  Model loaded from {'EMA' if use_ema else 'raw'} weights (step={ckpt.get('step','?')}, val_loss={val_loss})")
     return model
 
 
@@ -96,46 +91,46 @@ def gen_with_prompt(
 ) -> torch.Tensor:
     """Feed prompt codes through the model, then generate *n_new_frames* more.
 
+    Uses the delay-pattern flat token stream and KV-cache.
+
     Args:
-        prompt_codes: [1, T_prompt, n_q]  — ground-truth codes from an audio clip.
+        prompt_codes: [1, n_q, T_prompt]  — ground-truth codes from an audio clip.
     Returns:
-        all_codes: [1, T_prompt + n_new, n_q]  — prompt + generated codes.
+        all_codes: [1, n_q, T_prompt + n_new]  — prompt + generated codes.
     """
     prompt_codes = prompt_codes.to(DEVICE)
-    T_prompt = prompt_codes.size(1)
+    n_q = prompt_codes.size(1)
+    T_prompt = prompt_codes.size(2)
 
-    # Build KV cache by feeding prompt frames one at a time.
-    h, past_kvs = model.body_forward(prompt_codes[:, 0:1], past_kvs=[])
-    for i in range(1, T_prompt):
-        h, past_kvs = model.body_forward(prompt_codes[:, i:i + 1], past_kvs=past_kvs)
+    # Convert prompt codes to flat delay-pattern tokens.
+    flat_prompt = build_delay_input(prompt_codes, pad_token=CODEBOOK_SIZE)
+    T_flat_prompt = flat_prompt.size(1)
 
-    generated: list[torch.Tensor] = []
+    # Feed prompt tokens one at a time to build KV cache.
+    h, past_kvs = model.body_forward(flat_prompt[:, 0:1], past_kvs=[])
+    for i in range(1, T_flat_prompt):
+        h, past_kvs = model.body_forward(flat_prompt[:, i:i + 1], past_kvs=past_kvs)
 
-    # ---- First new frame ----
-    frame = _sample_one_frame(
-        h, model, LM_N_CODEBOOKS,
-        temperature=params["temperature"], top_k=params["top_k"],
-        top_p=params["top_p"], device=DEVICE,
-        past_codes=prompt_codes,
-        rep_penalty=params["rep_penalty"],
-    )
-    generated.append(frame.unsqueeze(1))          # [1, 1, n_q]
-
-    # ---- Subsequent frames ----
-    for _ in range(n_new_frames - 1):
-        next_input = generated[-1]                 # [1, 1, n_q]
-        h, past_kvs = model.body_forward(next_input, past_kvs=past_kvs)
-        all_past = torch.cat([prompt_codes, *generated], dim=1)
-        frame = _sample_one_frame(
-            h, model, LM_N_CODEBOOKS,
-            temperature=params["temperature"], top_k=params["top_k"],
-            top_p=params["top_p"], device=DEVICE,
-            past_codes=all_past,
+    # Generate new flat tokens (n_q tokens per frame in flat stream).
+    generated_flat: list[torch.Tensor] = []
+    for _ in range(n_new_frames * n_q):
+        logits = model.lm_head(h[:, -1:])
+        token = _sample_logits(
+            logits[:, 0],
+            temperature=params["temperature"],
+            top_k=params["top_k"],
+            top_p=params["top_p"],
             rep_penalty=params["rep_penalty"],
         )
-        generated.append(frame.unsqueeze(1))
+        generated_flat.append(token)
+        h, past_kvs = model.body_forward(token, past_kvs=past_kvs)
 
-    return torch.cat([prompt_codes, *generated], dim=1)
+    # Combine prompt + generated flat tokens and convert back to codes.
+    all_flat = torch.cat([flat_prompt, torch.cat(generated_flat, dim=1)], dim=1)
+    T_total = T_prompt + n_new_frames
+    all_codes = flat_to_codes(all_flat, n_q, T_total)
+    all_codes = all_codes.clamp(0, CODEBOOK_SIZE - 1)
+    return all_codes
 
 
 # ============================================================================
@@ -198,41 +193,9 @@ def main():
 
     all_metrics: list[dict] = []
 
-    # ---- 1. Unconditional — default params ----
-    print(f"\n[1/5] Generating {N_SAMPLES} unconditional samples (default params)")
-    for i in range(N_SAMPLES):
-        wav = generate_audio(
-            model, seconds=TOTAL_SECONDS, n_q=LM_N_CODEBOOKS,
-            temperature=DEFAULT_PARAMS["temperature"],
-            top_k=DEFAULT_PARAMS["top_k"],
-            top_p=DEFAULT_PARAMS["top_p"],
-            device=DEVICE, use_cache=True,
-            rep_penalty=DEFAULT_PARAMS["rep_penalty"],
-        )
-        save_audio(wav, f"{OUT_DIR}/unconditional_default/sample_{i}.wav")
-        m = analyze(wav)
-        m["label"] = f"uncond_def_{i}"
-        all_metrics.append(m)
-        print(f"  [{i}] dom={m['dom_freq_hz']}Hz  peak={m['peakiness']}x  top5={m['top5_energy_pct']}%")
+    # ---- (skipped) Unconditional samples ----
 
-    # ---- 2. Unconditional — warm params ----
-    print(f"\n[2/5] Generating {N_SAMPLES} unconditional samples (warm params)")
-    for i in range(N_SAMPLES):
-        wav = generate_audio(
-            model, seconds=TOTAL_SECONDS, n_q=LM_N_CODEBOOKS,
-            temperature=WARM_PARAMS["temperature"],
-            top_k=WARM_PARAMS["top_k"],
-            top_p=WARM_PARAMS["top_p"],
-            device=DEVICE, use_cache=True,
-            rep_penalty=WARM_PARAMS["rep_penalty"],
-        )
-        save_audio(wav, f"{OUT_DIR}/unconditional_warm/sample_{i}.wav")
-        m = analyze(wav)
-        m["label"] = f"uncond_warm_{i}"
-        all_metrics.append(m)
-        print(f"  [{i}] dom={m['dom_freq_hz']}Hz  peak={m['peakiness']}x  top5={m['top5_energy_pct']}%")
-
-    # ---- 3. Training clips — encode & analyze ----
+    # ---- Training clips — encode & analyze ----
     print(f"\n[3/5] Processing {len(selected)} training clips (first {PROMPT_SECONDS}s)")
     clip_codes: list[torch.Tensor] = []
     for i, path in enumerate(selected):
@@ -253,9 +216,8 @@ def main():
         all_metrics.append(m)
         print(f"  [{i}] '{path.name}' RMS={m['rms']:.4f}  dom={m['dom_freq_hz']}Hz")
 
-        # Encode to DAC codes [1, 6, T_frames]
+        # Encode to DAC codes [1, n_q, T_frames]
         codes = encode_audio(wav, SAMPLE_RATE, device=DEVICE)
-        codes = codes.permute(0, 2, 1).contiguous()  # [1, T, 6]
         clip_codes.append(codes)
 
     # ---- 4. Prompt-extension — default params ----
@@ -263,8 +225,7 @@ def main():
     print(f"\n[4/5] Generating {len(clip_codes)} prompt-extension samples (default params, {GEN_SECONDS}s gen)")
     for i, codes in enumerate(clip_codes):
         all_codes = gen_with_prompt(model, codes, DEFAULT_PARAMS, n_new)
-        all_codes_t = all_codes.permute(0, 2, 1).contiguous()  # [1, 6, T]
-        wav = decode_audio(all_codes_t, SAMPLE_RATE, DEVICE)
+        wav = decode_audio(all_codes, SAMPLE_RATE, DEVICE)
         save_audio(wav, f"{OUT_DIR}/prompt_default/sample_{i}.wav")
 
         # Full + section-wise analysis
@@ -288,8 +249,7 @@ def main():
     print(f"\n[5/5] Generating {len(clip_codes)} prompt-extension samples (warm params, {GEN_SECONDS}s gen)")
     for i, codes in enumerate(clip_codes):
         all_codes = gen_with_prompt(model, codes, WARM_PARAMS, n_new)
-        all_codes_t = all_codes.permute(0, 2, 1).contiguous()
-        wav = decode_audio(all_codes_t, SAMPLE_RATE, DEVICE)
+        wav = decode_audio(all_codes, SAMPLE_RATE, DEVICE)
         save_audio(wav, f"{OUT_DIR}/prompt_warm/sample_{i}.wav")
 
         m_full = analyze(wav)

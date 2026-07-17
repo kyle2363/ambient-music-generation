@@ -1,8 +1,8 @@
 import matplotlib.pyplot as plt
 import pandas as pd
 
-train = pd.read_csv("checkpoints/training_log.csv")
-cb = pd.read_csv("checkpoints/per_codebook_log.csv")
+train = pd.read_csv("checkpoints_ae_full/training_log.csv")
+cb = pd.read_csv("checkpoints_ae_full/per_codebook_log.csv")
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 

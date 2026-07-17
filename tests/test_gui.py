@@ -33,6 +33,7 @@ def _make_tiny_model() -> AudioLM | CoarseToFineAudioLM:
         n_codebooks=4,
         d_model=64,
         n_heads=4,
+        n_kv_heads=4,
         n_layers=2,
         d_ff=256,
         dropout=0.0,

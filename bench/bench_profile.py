@@ -1,15 +1,18 @@
 """Profile a single training step with torch.profiler.
 
 Usage:
-    .\.venv\Scripts\python.exe bench\bench_profile.py
-    .\.venv\Scripts\python.exe bench\bench_profile.py --no-compile
-    .\.venv\Scripts\python.exe bench\bench_profile.py --compile reduce-overhead
+    python -m bench.bench_profile
+    python -m bench.bench_profile --no-compile
+    python -m bench.bench_profile --compile reduce-overhead
 """
 from __future__ import annotations
 
 import argparse
 import time
 import torch
+
+import json
+from pathlib import Path
 
 from src.model import AudioLM, ModelConfig
 from src.dataset import AudioCodeDataset, collate_fn, CACHE_DIR, LM_N_CODEBOOKS
@@ -33,7 +36,18 @@ def main() -> None:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(42)
 
-    raw = AudioLM(ModelConfig()).to(device)
+    _map_path = Path(CACHE_DIR) / "artist_map.json"
+    if _map_path.exists():
+        with open(_map_path) as _fh:
+            _am = json.load(_fh)
+        _all = set()
+        for _v in _am.values():
+            _artists = _v if isinstance(_v, list) else [_v]
+            _all.update(_artists)
+        num_artists = len(_all) + 1
+    else:
+        num_artists = 1
+    raw = AudioLM(ModelConfig(num_artists=num_artists)).to(device)
     print(f"params: {raw.num_params() / 1e6:.2f}M  device={device}")
     if device == "cuda":
         print(f"GPU: {torch.cuda.get_device_name(0)}")
@@ -54,8 +68,8 @@ def main() -> None:
         collate_fn=collate_fn, num_workers=0, drop_last=True,
     )
     it = iter(loader)
-    tokens, mask = next(it)
-    tokens = tokens.to(device); mask = mask.to(device)
+    tokens, mask, artist_ids = next(it)
+    tokens = tokens.to(device); mask = mask.to(device); artist_ids = artist_ids.to(device)
     print(f"batch tokens shape: {tuple(tokens.shape)}  "
           f"min_len={int(mask.sum(1).min().item())}  "
           f"max_len={int(mask.sum(1).max().item())}")
@@ -67,19 +81,19 @@ def main() -> None:
     print("warmup...")
     for i in range(args.n_warmup):
         try:
-            t, m = next(it)
+            t, m, a = next(it)
         except StopIteration:
-            it = iter(loader); t, m = next(it)
-        t = t.to(device); m = m.to(device)
+            it = iter(loader); t, m, a = next(it)
+        t = t.to(device); m = m.to(device); a = a.to(device)
         if device == "cuda":
             torch.compiler.cudagraph_mark_step_begin()
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
-            loss = train_step(model, t, m, pad_token=CODEBOOK_SIZE, label_smooth=0.1)
-        (loss / args.grad_accum).backward()
+            loss_val, _ = train_step(model, t, m, pad_token=CODEBOOK_SIZE, label_smooth=0.1, artist_ids=a)
+        (loss_val / args.grad_accum).backward()
         opt.step(); opt.zero_grad(set_to_none=True)
         if device == "cuda":
             torch.cuda.synchronize()
-        print(f"  warmup {i}: loss={loss.item():.4f}")
+        print(f"  warmup {i}: loss={loss_val.detach().cpu().item():.4f}")
 
     if device == "cuda":
         torch.cuda.synchronize()
@@ -99,16 +113,16 @@ def main() -> None:
             with torch.profiler.record_function("train_step_full"):
                 for i in range(args.n_meas):
                     try:
-                        t, m = next(it)
+                        t, m, a = next(it)
                     except StopIteration:
-                        it = iter(loader); t, m = next(it)
-                    t = t.to(device); m = m.to(device)
+                        it = iter(loader); t, m, a = next(it)
+                    t = t.to(device); m = m.to(device); a = a.to(device)
                     if device == "cuda":
                         torch.compiler.cudagraph_mark_step_begin()
                     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
-                        loss = train_step(model, t, m, pad_token=CODEBOOK_SIZE,
-                                          label_smooth=0.1)
-                    (loss / args.grad_accum).backward()
+                        loss_val, _ = train_step(model, t, m, pad_token=CODEBOOK_SIZE,
+                                                 label_smooth=0.1, artist_ids=a)
+                    (loss_val / args.grad_accum).backward()
                     opt.step(); opt.zero_grad(set_to_none=True)
                     if device == "cuda":
                         torch.cuda.synchronize()
@@ -121,16 +135,16 @@ def main() -> None:
     for i in range(args.n_meas):
         for _ in range(args.grad_accum):
             try:
-                t, m = next(it)
+                t, m, a = next(it)
             except StopIteration:
-                it = iter(loader); t, m = next(it)
-            t = t.to(device); m = m.to(device)
+                it = iter(loader); t, m, a = next(it)
+            t = t.to(device); m = m.to(device); a = a.to(device)
             if device == "cuda":
                 torch.compiler.cudagraph_mark_step_begin()
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=True):
-                loss = train_step(model, t, m, pad_token=CODEBOOK_SIZE, label_smooth=0.1)
-            (loss / args.grad_accum).backward()
-            accum_loss += loss.item()
+                loss_val, _ = train_step(model, t, m, pad_token=CODEBOOK_SIZE, label_smooth=0.1, artist_ids=a)
+            (loss_val / args.grad_accum).backward()
+            accum_loss += loss_val.item()
         opt.step(); opt.zero_grad(set_to_none=True)
     if device == "cuda":
         torch.cuda.synchronize()

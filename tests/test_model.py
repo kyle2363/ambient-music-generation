@@ -26,7 +26,7 @@ def test_model_param_count():
     config = ModelConfig()
     model = AudioLM(config)
     n = model.num_params()
-    assert 25e6 < n < 100e6, f"param count {n/1e6:.1f}M outside [25, 100]M range"
+    assert 25e6 < n < 120e6, f"param count {n/1e6:.1f}M outside [25, 120]M range"
 
 
 # ----------------------------------------------------------------------------

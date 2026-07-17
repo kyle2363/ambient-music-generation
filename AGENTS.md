@@ -15,8 +15,8 @@ below run from the repo root on Windows.
   `delay_emb` indicating which codebook slot each position belongs to.
   `src/delay_pattern.py` is on the training/generation path (`src/train.py`,
   `src/generate.py`).
-- `ModelConfig` defaults (`src/model.py`): `d_model=576`, `n_heads=12`,
-  `n_kv_heads=4` (GQA), `n_layers=10`, `d_ff=2816`, `dropout=0.05`,
+- `ModelConfig` defaults (`src/model.py`): `d_model=768`, `n_heads=12`,
+  `n_kv_heads=6` (GQA), `n_layers=10`, `d_ff=6144`, `dropout=0.05`,
   `max_seq_len=8192`, untied `lm_head`, RMSNorm, RoPE, SwiGLU.
 - **Artist conditioning** (`num_artists`, `artist_emb`): learned embedding added
   to token + delay embeddings at all positions. 274 artists (273 from dreamscape

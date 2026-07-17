@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from ..model import AudioLM, ModelConfig, CoarseToFineAudioLM
+from ..model import AudioLM, ModelConfig, CoarseToFineAudioLM, infer_model_config_from_sd
 from ..dit import DiT, DiTConfig
 from ..latent_ae import LatentAE, LatentAEConfig
 from ..encode import FRAME_RATE
@@ -38,9 +38,12 @@ def get_artist_list() -> list[str]:
         return []
     try:
         with open(p) as fh:
-            stem_to_artist = json.load(fh)
-        names = sorted({"__unknown__"} | set(stem_to_artist.values()))
-        return names
+            stem_to_artists = json.load(fh)
+        names = {"__unknown__"}
+        for v in stem_to_artists.values():
+            artists = v if isinstance(v, list) else [v]
+            names.update(artists)
+        return sorted(names)
     except Exception:
         return []
 
@@ -56,9 +59,13 @@ def resolve_artist_name(name: str | None) -> int | None:
         return None
     try:
         with open(p) as fh:
-            stem_to_artist = json.load(fh)
-        names = sorted({"__unknown__"} | set(stem_to_artist.values()))
-        name_to_id = {n: i for i, n in enumerate(names)}
+            stem_to_artists = json.load(fh)
+        names = {"__unknown__"}
+        for v in stem_to_artists.values():
+            artists = v if isinstance(v, list) else [v]
+            names.update(artists)
+        sorted_names = sorted(names)
+        name_to_id = {n: i for i, n in enumerate(sorted_names)}
         artist_id = name_to_id.get(name)
         if artist_id is None:
             lc = {k.lower(): v for k, v in name_to_id.items()}
@@ -222,7 +229,11 @@ def load_checkpoint(path: str | Path, device: str = "cpu",
         train_cfg = ckpt.get("config", None)
         n_coarse = train_cfg.coarse_codebooks if train_cfg else 2
         n_fine = train_cfg.fine_codebooks if train_cfg else 4
-        coarse_cfg = ModelConfig(n_codebooks=n_coarse)
+        coarse_sd = ckpt.get("coarse", {})
+        coarse_kwargs = infer_model_config_from_sd(coarse_sd) if coarse_sd else {}
+        coarse_kwargs.pop("n_codebooks", None)
+        coarse_kwargs.pop("num_artists", None)
+        coarse_cfg = ModelConfig(n_codebooks=n_coarse, **coarse_kwargs)
         fine_cfg = ModelConfig(
             n_codebooks=n_fine,
             d_model=coarse_cfg.d_model,
@@ -247,8 +258,8 @@ def load_checkpoint(path: str | Path, device: str = "cpu",
         # --- Single-stage AR checkpoint ---
         state_dict = ckpt["ema_model"] if (use_ema and "ema_model" in ckpt) else ckpt["model"]
         state_dict = _strip_orig_mod(state_dict)
-        na = state_dict.get("artist_emb.weight", torch.zeros(1)).shape[0]
-        model = AudioLM(ModelConfig(num_artists=na)).to(device)
+        cfg_kwargs = infer_model_config_from_sd(state_dict)
+        model = AudioLM(ModelConfig(**cfg_kwargs)).to(device)
         model.load_state_dict(state_dict, strict=False)
 
     model.eval()

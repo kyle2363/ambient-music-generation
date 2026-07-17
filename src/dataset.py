@@ -8,6 +8,7 @@ song RMS loudness.
 
 from __future__ import annotations
 
+import gc
 import random
 from pathlib import Path
 
@@ -39,56 +40,91 @@ UNKNOWN_ARTIST: str = "__unknown__"
 
 
 def extract_artist_name(f_audio: Path) -> str:
-    """Extract artist name from filepath.
+    """Extract artist name from filename ``Artist - Title`` pattern.
     
-    Only files under a parent dir containing 'dreamscape' use the
-    ``Artist - Title (info).ext`` filename pattern.
-    All other files are marked as ``UNKNOWN_ARTIST``.
+    If the stem contains `` - ``, returns the part before it.
+    Otherwise returns ``UNKNOWN_ARTIST``.
     """
-    parent = f_audio.parent.name.lower()
-    if "dreamscape" in parent:
-        name = f_audio.stem
-        if " - " in name:
-            return name.split(" - ")[0].strip()
+    name = f_audio.stem
+    if " - " in name:
+        return name.split(" - ")[0].strip()
     return UNKNOWN_ARTIST
 
 
 def build_artist_map(
     audio_dir: str | Path = AUDIO_DIR,
     cache_dir: str | Path = CACHE_DIR,
+    artist_overrides: dict[str, str] | None = None,
 ) -> None:
     """Scan *audio_dir* and write ``artist_map.json`` to *cache_dir*.
-    
+
     Uses the same MD5 stem as ``precompute_cache`` so the map keys
     match ``cache.index.json`` stems.
-    Idempotent -- existing stems are skipped.  Files without a `` - `` 
-    pattern in ``dreamscape`` subdirs are skipped (not written to map,
-    treated as unconditioned by the dataset).
+    Idempotent -- existing stems are skipped.  Files whose stem lacks
+    `` - `` are skipped (not written to map, treated as unconditioned
+    by the dataset).
+
+    *artist_overrides* maps a directory path (relative to *audio_dir* or
+    absolute) to an artist name.  Any file whose full path contains the
+    override key is assigned that artist, bypassing the normal
+    ``extract_artist_name`` logic.
+
+    Collaboration tracks (e.g. ``".diedlonely, jay karin - title"``) are
+    split on ``", "`` so that *each* artist gets its own entry for the
+    same stem.  The map stores ``{stem: [artist1, artist2, ...]}``.
     """
     import hashlib
     import json
+
+    if artist_overrides is None:
+        artist_overrides = {
+            "Lucas King - Sad Piano Music": "piano",
+        }
 
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     map_path = cache_dir / "artist_map.json"
 
-    existing: dict[str, str] = {}
+    # -- normalise override keys to forward-slash relative paths
+    norm_overrides: dict[str, str] = {}
+    for k, v in artist_overrides.items():
+        norm_overrides[k.replace("\\", "/")] = v
+
+    existing: dict[str, list[str]] = {}
     if map_path.exists():
         with open(map_path) as fh:
-            existing = json.load(fh)
+            raw = json.load(fh)
+        # migrate old single-string entries to lists
+        for k, v in raw.items():
+            existing[k] = v if isinstance(v, list) else [v]
 
     files = sorted(Path(audio_dir).rglob("*"))
     files = [f for f in files
              if f.suffix.lower() in {".mp3", ".wav", ".flac", ".ogg", ".aac", ".opus"}]
 
-    new_entries: dict[str, str] = {}
+    new_entries: dict[str, list[str]] = {}
     for f in files:
         h = hashlib.md5(str(f).encode()).hexdigest()[:16]
         if h in existing:
             continue
-        artist = extract_artist_name(f)
-        if artist != UNKNOWN_ARTIST:
-            new_entries[h] = artist
+
+        # -- check folder overrides first
+        f_posix = str(f).replace("\\", "/")
+        artist_raw = None
+        for override_key, override_name in norm_overrides.items():
+            if override_key in f_posix:
+                artist_raw = override_name
+                break
+
+        # -- normal filename-based extraction
+        if artist_raw is None:
+            artist_raw = extract_artist_name(f)
+            if artist_raw == UNKNOWN_ARTIST:
+                continue
+
+        # -- split collaborators: "A, B, C" -> ["A", "B", "C"]
+        artists = [a.strip() for a in artist_raw.split(", ") if a.strip()]
+        new_entries[h] = artists
 
     if new_entries:
         existing.update(new_entries)
@@ -161,6 +197,7 @@ def precompute_cache(
     f_out = None
     try:
         for i, f_audio in enumerate(files):
+            wav = None
             try:
                 h = hashlib.md5(str(f_audio).encode()).hexdigest()[:16]
                 if h in existing_stems:
@@ -172,10 +209,13 @@ def precompute_cache(
                 import librosa
                 wav_np = wav.cpu().numpy().squeeze(0)
                 wav_trimmed, _ = librosa.effects.trim(wav_np, top_db=40)
+                del wav_np
                 if wav_trimmed.shape[-1] < SAMPLE_RATE * 2:
                     print(f"skip (too short after trim): {f_audio.name}")
+                    del wav_trimmed
                     continue
                 wav = torch.from_numpy(wav_trimmed).unsqueeze(0)
+                del wav_trimmed
 
                 # Peak-normalize to 0.99.
                 peak = wav.abs().max()
@@ -196,11 +236,12 @@ def precompute_cache(
                     print(f"truncate (>{max_seconds}s): {safe_name}")
                     wav = wav[..., :max_samples]
 
-                # Encode in chunks to keep VRAM bounded.
+                # Encode chunks to keep VRAM bounded; write each chunk to disk
+                # immediately instead of accumulating all chunks in memory.
                 chunk_samples = CHUNK_SECONDS * SAMPLE_RATE
                 n_chunks = (wav.shape[-1] + chunk_samples - 1) // chunk_samples
-                code_chunks: list[torch.Tensor] = []
                 first_n_q: int | None = None
+                total_frames_written = 0
                 for ci in range(n_chunks):
                     lo = ci * chunk_samples
                     hi = min(lo + chunk_samples, wav.shape[-1])
@@ -212,24 +253,28 @@ def precompute_cache(
                             cached_n_q = first_n_q
                     elif codes_chunk.shape[1] != first_n_q:
                         raise ValueError(f"n_q mismatch within song: {codes_chunk.shape[1]} != {first_n_q}")
-                    code_chunks.append(codes_chunk[0])  # [n_q, T_chunk_frames]
+                    codes_np = codes_chunk[0].t().contiguous().numpy().astype(np.int16)
+                    if f_out is None:
+                        f_out = open(bin_path, "ab")
+                    f_out.write(codes_np.tobytes())
+                    total_frames_written += codes_np.shape[0]
 
-                codes = torch.cat(code_chunks, dim=1)  # [n_q, T_total_frames]
-                if f_out is None:
-                    f_out = open(bin_path, "ab")
-                arr = codes.t().contiguous().numpy().astype(np.int16)
-                f_out.write(arr.tobytes())
-                T = arr.shape[0]
-                entry = {"stem": h, "offset": offset_frames, "T": T, "rms": round(rms, 6)}
+                entry = {"stem": h, "offset": offset_frames, "T": total_frames_written, "rms": round(rms, 6)}
                 new_entries.append(entry)
-                offset_frames += T
+                offset_frames += total_frames_written
                 total_new += 1
                 safe_name = f_audio.name.encode('ascii', 'replace').decode('ascii')
-                print(f"[{i+1}/{len(files)}] {safe_name} -> ({cached_n_q}, {T}, rms={rms:.4f})")
+                print(f"[{i+1}/{len(files)}] {safe_name} -> ({cached_n_q}, {total_frames_written}, rms={rms:.4f})")
 
             except Exception as e:
                 safe_name = f_audio.name.encode('ascii', 'replace').decode('ascii')
                 print(f"skip (error): {safe_name} — {e}")
+
+            # Delete large tensors before gc so they are eligible for immediate reclamation.
+            del wav
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
             # Commit after each song so interrupted runs can resume.
             if f_out is not None:
@@ -307,28 +352,37 @@ class AudioCodeDataset(Dataset):
         )
 
         # ---- artist map ----
-        stem_to_artist: dict[str, str] = {}
+        # New format: {stem: [artist1, artist2, ...]}
+        # Old format: {stem: "artist"} -- auto-migrated on read
+        stem_to_artists: dict[str, list[str]] = {}
         if map_path.exists():
             with open(map_path) as fh:
-                stem_to_artist = json.load(fh)
-        all_artist_names = sorted({UNKNOWN_ARTIST} | set(stem_to_artist.values()))
+                raw = json.load(fh)
+            for k, v in raw.items():
+                stem_to_artists[k] = v if isinstance(v, list) else [v]
+        all_artist_names = sorted(
+            {UNKNOWN_ARTIST} | {a for artists in stem_to_artists.values() for a in artists}
+        )
         self._artist_to_id = {name: i for i, name in enumerate(all_artist_names)}
         self._id_to_artist = {i: name for name, i in self._artist_to_id.items()}
-        self._stem_to_artist = stem_to_artist
+        self._stem_to_artists = stem_to_artists
         self.num_artists = len(all_artist_names)
 
-        # Build song list: each entry has (offset, T, rms, artist_id).
+        # Build song list: one entry per (song, artist) pair.
+        # Collaboration tracks produce multiple entries so each artist
+        # is trained on the same audio independently.
         songs_raw = []
         for e in all_songs:
             stem = e["stem"]
-            artist_name = stem_to_artist.get(stem, UNKNOWN_ARTIST)
-            songs_raw.append({
-                "stem": stem,
-                "offset": int(e["offset"]),
-                "T": int(e["T"]),
-                "rms": float(e.get("rms", 1.0)),
-                "artist_id": self._artist_to_id[artist_name],
-            })
+            artists = stem_to_artists.get(stem, [UNKNOWN_ARTIST])
+            for artist_name in artists:
+                songs_raw.append({
+                    "stem": stem,
+                    "offset": int(e["offset"]),
+                    "T": int(e["T"]),
+                    "rms": float(e.get("rms", 1.0)),
+                    "artist_id": self._artist_to_id[artist_name],
+                })
 
         # ---- train/val split (by song) ----
         rng = random.Random(seed)

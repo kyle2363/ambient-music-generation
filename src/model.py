@@ -22,11 +22,11 @@ from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS
 class ModelConfig:
     vocab_size: int = CODEBOOK_SIZE + 1
     n_codebooks: int = LM_N_CODEBOOKS
-    d_model: int = 576
+    d_model: int = 768
     n_heads: int = 12
-    n_kv_heads: int = 4
+    n_kv_heads: int = 6
     n_layers: int = 10
-    d_ff: int = 2816
+    d_ff: int = 6144
     dropout: float = 0.05
     max_seq_len: int = 8192
     rope_theta: float = 10000.0
@@ -46,6 +46,62 @@ class ModelConfig:
             dropout=0.0,
             max_seq_len=512,
         )
+
+
+def infer_model_config_from_sd(sd: dict) -> dict:
+    """Infer d_model, n_heads, n_kv_heads, n_layers, d_ff, n_codebooks,
+    and num_artists from a checkpoint state dict.
+
+    This allows loading checkpoints whose config differs from the current
+    code defaults (e.g. old d_ff=2816 checkpoints loaded with new d_ff=6144).
+    """
+    kwargs: dict = {}
+    # d_model from token_emb or lm_head
+    for key in ("token_emb.weight", "lm_head.weight"):
+        if key in sd:
+            kwargs["d_model"] = sd[key].shape[-1]
+            break
+    # d_ff from first feed-forward layer
+    for key in sd:
+        if key.endswith("ff.w1.weight"):
+            hidden = sd[key].shape[0]
+            kwargs["d_ff"] = int(hidden * 3 / 2)
+            break
+    # n_heads + n_kv_heads from kv_proj (inferable since kv_proj encodes both)
+    d_model = kwargs.get("d_model", 768)
+    for key in sd:
+        if key.endswith("attn.kv_proj.weight"):
+            kv_dim = sd[key].shape[0]
+            for nh in [12, 16, 8, 24, 6, 10, 20, 4]:
+                if d_model % nh != 0:
+                    continue
+                hd = d_model // nh
+                if kv_dim % (2 * hd) != 0:
+                    continue
+                n_kv = kv_dim // (2 * hd)
+                if nh % n_kv == 0:
+                    kwargs["n_heads"] = nh
+                    kwargs["n_kv_heads"] = n_kv
+                    break
+            break
+    # n_codebooks from delay_emb or token_emb count
+    if "delay_emb.weight" in sd:
+        kwargs["n_codebooks"] = sd["delay_emb.weight"].shape[0]
+    else:
+        n_cb = max(int(k.split(".")[1]) for k in sd
+                   if k.startswith("token_emb.")) + 1
+        kwargs["n_codebooks"] = n_cb
+    # n_layers from layer count
+    layer_indices = set()
+    for key in sd:
+        if key.startswith("layers.") and "." in key:
+            layer_indices.add(int(key.split(".")[1]))
+    if layer_indices:
+        kwargs["n_layers"] = max(layer_indices) + 1
+    # num_artists from artist_emb
+    if "artist_emb.weight" in sd:
+        kwargs["num_artists"] = sd["artist_emb.weight"].shape[0]
+    return kwargs
 
 
 # ============================================================================

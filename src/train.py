@@ -120,7 +120,7 @@ class TrainConfig:
     eval_generate: bool = True
     eval_seconds: float = 6.0
     eval_max_batches: int = 50
-    log_csv: str | None = "checkpoints/training_log.csv"
+    log_csv: str | None = None
     resume: str | None = None
     num_workers: int = 2
     prefetch_factor: int = 2
@@ -128,6 +128,10 @@ class TrainConfig:
     codebook_weights: tuple = (0.8, 0.9, 1.0, 1.1)
     lr_floor: float = 0.01
     mode: str = "single"
+    d_model: int = 768
+    n_heads: int = 12
+    n_kv_heads: int = 6
+    d_ff: int = 6144
     coarse_codebooks: int = 2
     fine_codebooks: int = 4
     ae_latent_dim: int = 1024
@@ -154,6 +158,8 @@ class TrainConfig:
     dit_d_ff: int = 4096
     subset_n: int = 0
     target_length: int | None = None
+    profile: bool = False
+    profile_steps: int = 50
 
 
 # ============================================================================
@@ -315,7 +321,7 @@ def calibrate_latent_scale(
     mu_vals = []
     ae.eval()
     with torch.no_grad():
-        for i, (tokens, mask) in enumerate(loader):
+        for i, (tokens, mask, _) in enumerate(loader):
             if i >= n_batches:
                 break
             mu, _, _ = ae.encode(tokens.to(device))
@@ -409,6 +415,9 @@ def train(config: TrainConfig) -> None:
     torch.manual_seed(config.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
+    if config.log_csv is None:
+        config.log_csv = str(Path(config.out_dir) / "training_log.csv")
+
     # Pre-load frozen AE for diffusion mode (must happen before DiT creation)
     ae = None
     ae_d_model = 1024   # defaults, updated from checkpoint
@@ -460,7 +469,13 @@ def train(config: TrainConfig) -> None:
         ae_cfg = LatentAEConfig(latent_dim=config.ae_latent_dim, kl_beta=config.ae_kl_beta, downsample=config.ae_downsample, d_model=config.ae_d_model, n_blocks=config.ae_n_blocks)
         raw_model = LatentAE(ae_cfg).to(device)
     elif config.mode == "two_stage":
-        coarse_cfg = ModelConfig(n_codebooks=config.coarse_codebooks)
+        coarse_cfg = ModelConfig(
+            n_codebooks=config.coarse_codebooks,
+            d_model=config.d_model,
+            n_heads=config.n_heads,
+            n_kv_heads=config.n_kv_heads,
+            d_ff=config.d_ff,
+        )
         fine_cfg = ModelConfig(
             n_codebooks=config.fine_codebooks,
             d_model=coarse_cfg.d_model,
@@ -482,8 +497,16 @@ def train(config: TrainConfig) -> None:
             import json as _json
             with open(_map_path) as _fh:
                 _am = _json.load(_fh)
-            num_artists = len(set(_am.values())) + 1
-        raw_model = AudioLM(ModelConfig(num_artists=num_artists)).to(device)
+            _all = set()
+            for _v in _am.values():
+                _artists = _v if isinstance(_v, list) else [_v]
+                _all.update(_artists)
+            num_artists = len(_all) + 1
+        raw_model = AudioLM(ModelConfig(
+            d_model=config.d_model, n_heads=config.n_heads,
+            n_kv_heads=config.n_kv_heads, d_ff=config.d_ff,
+            num_artists=num_artists,
+        )).to(device)
 
     if config.mode == "diffusion":
         n_cb = LM_N_CODEBOOKS
@@ -545,14 +568,13 @@ def train(config: TrainConfig) -> None:
         print(f"resumed from {config.resume} at step {resume_step} (val_loss={best_val_loss:.4f})")
 
     model = raw_model
-    if device == "cuda" and not config.no_compile:
-        # mode="default" compiles via TorchDynamo inductor for ~2x speedup.
-        # First forward call triggers compilation (can take minutes on Windows).
-        # Use --no-compile to skip this if compilation hangs or is too slow.
+    _should_compile = device == "cuda" and not config.no_compile and not config.profile
+    if _should_compile:
         model = torch.compile(raw_model, mode="default")
     print(f"Model params: {raw_model.num_params()/1e6:.1f}M")
     if device == "cuda":
-        print("torch.compile " + ("enabled" if not config.no_compile else "disabled (--no-compile)"))
+        status = "disabled" if config.no_compile else "disabled (--profile)" if config.profile else "enabled"
+        print(f"torch.compile {status}")
 
     train_ds_kwargs = dict(
         subset="train", val_size=config.val_size,
@@ -616,7 +638,11 @@ def train(config: TrainConfig) -> None:
         elif config.mode == "two_stage":
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
-            ema_model = AudioLM(ModelConfig(num_artists=num_artists)).to(device)
+            ema_model = AudioLM(ModelConfig(
+                d_model=config.d_model, n_heads=config.n_heads,
+                n_kv_heads=config.n_kv_heads, d_ff=config.d_ff,
+                num_artists=num_artists,
+            )).to(device)
         if config.resume and "ema_model" in ckpt:
             ema_sd = ckpt["ema_model"]
             if any(k.startswith("_orig_mod.") for k in ema_sd):
@@ -633,8 +659,23 @@ def train(config: TrainConfig) -> None:
     (Path(config.out_dir) / "samples").mkdir(parents=True, exist_ok=True)
 
     step = resume_step
+
+    # When profiling, run for profile_steps and then exit
+    if config.profile:
+        config.max_steps = resume_step + config.profile_steps
+        print(f"Profile mode: running {config.profile_steps} steps then printing breakdown")
+        print(f"  (torch.compile disabled, eval/save/val skipped)")
+
     loader_iter = iter(train_loader)
     raw_model.train()
+
+    # Profiling accumulators (CUDA events, sync once per opt-step)
+    if config.profile:
+        import collections
+        _E = torch.cuda.Event
+        prof_buf = collections.defaultdict(list)
+        prof_count = collections.defaultdict(int)
+
     pbar = tqdm(initial=resume_step, total=config.max_steps,
                 desc="train", unit="step", dynamic_ncols=True)
     steps_without_improvement = 0
@@ -646,6 +687,11 @@ def train(config: TrainConfig) -> None:
         running_loss = torch.zeros((), device=device, dtype=torch.float32)
         running_per_cb: list[torch.Tensor] | None = None
         for _ in range(config.grad_accum):
+            if config.profile:
+                dl_s = _E(enable_timing=True); fw_s = _E(enable_timing=True)
+                bw_s = _E(enable_timing=True); dl_e = _E(enable_timing=True)
+                fw_e = _E(enable_timing=True); bw_e = _E(enable_timing=True)
+                dl_s.record()
             try:
                 tokens, mask, artist_ids = next(loader_iter)
             except StopIteration:
@@ -653,6 +699,11 @@ def train(config: TrainConfig) -> None:
                 tokens, mask, artist_ids = next(loader_iter)
             tokens, mask = tokens.to(device), mask.to(device)
             artist_ids = artist_ids.to(device)
+            if config.profile:
+                dl_e.record()
+                prof_buf["data_load"].append((dl_s, dl_e))
+                prof_count["data_load"] += 1
+                fw_s.record()
 
             # Mark the CUDA-graph step boundary before every forward so the
             # reduce-overhead compiler mode can replay the graph per iteration
@@ -692,23 +743,83 @@ def train(config: TrainConfig) -> None:
                         running_per_cb = [torch.zeros_like(x) for x in per_cb]
                     for i, cb_val in enumerate(per_cb):
                         running_per_cb[i] += cb_val.detach()
+            if config.profile:
+                fw_e.record()
+                prof_buf["forward"].append((fw_s, fw_e))
+                prof_count["forward"] += 1
+                bw_s.record()
             (loss / config.grad_accum).backward()
+            if config.profile:
+                bw_e.record()
+                prof_buf["backward"].append((bw_s, bw_e))
+                prof_count["backward"] += 1
             running_loss += loss.detach()
 
+        if config.profile:
+            cp_s = _E(enable_timing=True); cp_e = _E(enable_timing=True); cp_s.record()
         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), max_norm=1.0)
+        if config.profile:
+            cp_e.record()
+            prof_buf["clip"].append((cp_s, cp_e))
+            prof_count["clip"] += 1
 
         peak_lr = config.diff_lr if config.mode == "diffusion" else config.lr
         lr = get_lr(step, config, peak_lr=peak_lr)
         for pg in optimizer.param_groups:
             pg["lr"] = lr
 
+        if config.profile:
+            opt_s = _E(enable_timing=True); opt_e = _E(enable_timing=True); opt_s.record()
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
+        if config.profile:
+            opt_e.record()
+            prof_buf["optimizer"].append((opt_s, opt_e))
+            prof_count["optimizer"] += 1
 
+        if config.profile:
+            ema_s = _E(enable_timing=True); ema_e = _E(enable_timing=True); ema_s.record()
         if config.use_ema:
             with torch.no_grad():
                 for ema_p, model_p in zip(ema_model.parameters(), raw_model.parameters()):
                     ema_p.mul_(config.ema_decay).add_(model_p, alpha=1 - config.ema_decay)
+        if config.profile:
+            ema_e.record()
+            prof_buf["ema"].append((ema_s, ema_e))
+            prof_count["ema"] += 1
+
+            steps_done = step - resume_step + 1
+            if steps_done >= config.profile_steps:
+                torch.cuda.synchronize()
+                prof_acc = {}
+                for name, pairs in prof_buf.items():
+                    total = sum(e0.elapsed_time(e1) for e0, e1 in pairs)
+                    prof_acc[name] = total
+                cum = sum(prof_acc.values())
+                pbar.close()
+                print("\n===== PROFILE RESULTS (CUDA time) =====")
+                print(f"  Ran {steps_done} opt-steps (batch={config.batch_size}, "
+                      f"grad_accum={config.grad_accum}, eff_batch={config.batch_size*config.grad_accum})")
+                print(f"  Total GPU time: {cum:.0f}ms, {cum / steps_done:.0f}ms/opt-step")
+                sections = ["data_load", "forward", "backward", "clip", "optimizer", "ema"]
+                for name in sections:
+                    total = prof_acc.get(name, 0.0)
+                    count = prof_count.get(name, 0)
+                    avg = total / max(count, 1)
+                    pct = total / cum * 100 if cum > 0 else 0
+                    print(f"  {name:>12s}: {total:>8.0f}ms  {avg:>7.2f}ms/call  "
+                          f"{pct:>5.1f}%  ({count} calls)")
+                compute = prof_acc.get("forward", 0) + prof_acc.get("backward", 0)
+                dl = prof_acc.get("data_load", 0)
+                overhead = cum - compute - dl
+                print(f"  {'-' * 52}")
+                print(f"  {'compute (fwd+bwd)':>18s}: {compute / steps_done:>8.1f}ms/step  "
+                      f"{compute/cum*100:.1f}%")
+                print(f"  {'data_load':>18s}: {dl / steps_done:>8.1f}ms/step  "
+                      f"{dl/cum*100:.1f}%")
+                print(f"  {'overhead':>18s}: {overhead / steps_done:>8.1f}ms/step  "
+                      f"{overhead/cum*100:.1f}%")
+                break
 
         avg_loss = (running_loss / config.grad_accum).item()
 
@@ -947,6 +1058,14 @@ def _cli() -> None:
                         choices=["single", "two_stage", "ae", "diffusion"],
                         help="'single'=AudioLM, 'two_stage'=CoarseToFine, 'ae'=LatentAE, 'diffusion'=DiT"
                         "  (requires --ae_checkpoint)")
+    parser.add_argument("--d_model", type=int, default=768,
+                        help="Transformer width (default 768)")
+    parser.add_argument("--n_heads", type=int, default=12,
+                        help="Number of attention heads (default 12)")
+    parser.add_argument("--n_kv_heads", type=int, default=6,
+                        help="Number of KV heads for GQA (default 6)")
+    parser.add_argument("--d_ff", type=int, default=6144,
+                        help="FFN inner dim (default 6144; SwiGLU hidden = 2/3 = 4096)")
     parser.add_argument("--subset_n", type=int, default=0,
                         help="Use only N songs from the dataset for faster iteration (0 = all)")
     parser.add_argument("--ae_latent_dim", type=int, default=1024,
@@ -997,6 +1116,10 @@ def _cli() -> None:
                         help="Number of coarse codebooks (two-stage mode, default 2)")
     parser.add_argument("--fine_codebooks", type=int, default=4,
                         help="Number of fine codebooks (two-stage mode, default 4)")
+    parser.add_argument("--profile", action="store_true",
+                        help="Run with lightweight CUDA-event profiling and exit after --profile_steps")
+    parser.add_argument("--profile_steps", type=int, default=50,
+                        help="Number of optimizer steps to profile (default 50)")
     args = parser.parse_args()
 
     config = TrainConfig(
@@ -1011,6 +1134,10 @@ def _cli() -> None:
         lr_floor=args.lr_floor,
         codebook_weights=tuple(args.codebook_weights),
         mode=args.mode,
+        d_model=args.d_model,
+        n_heads=args.n_heads,
+        n_kv_heads=args.n_kv_heads,
+        d_ff=args.d_ff,
         coarse_codebooks=args.coarse_codebooks,
         fine_codebooks=args.fine_codebooks,
         ae_latent_dim=args.ae_latent_dim,
@@ -1036,6 +1163,8 @@ def _cli() -> None:
         subset_n=args.subset_n,
         target_length=args.target_length,
         eval_max_batches=args.eval_max_batches,
+        profile=args.profile,
+        profile_steps=args.profile_steps,
     )
     train(config)
 

@@ -21,6 +21,7 @@ data/
 checkpoints/
 checkpoints_*/
 *.pt
+ar
 
 # Profiling / throwaway scripts
 bench/
