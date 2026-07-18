@@ -173,6 +173,23 @@ def load_ae_checkpoint(path: str | Path, device: str = "cpu",
     return ae
 
 
+def _model_config_from_trainconfig(train_cfg) -> dict:
+    """Extract ModelConfig kwargs from a TrainConfig checkpoint entry."""
+    if train_cfg is None:
+        return {}
+    for attr in ("d_model", "n_heads", "n_kv_heads"):
+        if not hasattr(train_cfg, attr):
+            return {}
+    kwargs = dict(
+        d_model=train_cfg.d_model,
+        n_heads=train_cfg.n_heads,
+        n_kv_heads=train_cfg.n_kv_heads,
+        n_layers=getattr(train_cfg, "n_layers", 10),
+        d_ff=getattr(train_cfg, "d_ff", 6144),
+    )
+    return kwargs
+
+
 def load_checkpoint(path: str | Path, device: str = "cpu",
                     use_ema: bool = False,
                     ae_path: str | None = None) -> tuple[ModelT, LatentAE | None]:
@@ -230,7 +247,9 @@ def load_checkpoint(path: str | Path, device: str = "cpu",
         n_coarse = train_cfg.coarse_codebooks if train_cfg else 2
         n_fine = train_cfg.fine_codebooks if train_cfg else 4
         coarse_sd = ckpt.get("coarse", {})
-        coarse_kwargs = infer_model_config_from_sd(coarse_sd) if coarse_sd else {}
+        coarse_kwargs = _model_config_from_trainconfig(train_cfg) if train_cfg else {}
+        if not coarse_kwargs:
+            coarse_kwargs = infer_model_config_from_sd(coarse_sd) if coarse_sd else {}
         coarse_kwargs.pop("n_codebooks", None)
         coarse_kwargs.pop("num_artists", None)
         coarse_cfg = ModelConfig(n_codebooks=n_coarse, **coarse_kwargs)
@@ -258,7 +277,17 @@ def load_checkpoint(path: str | Path, device: str = "cpu",
         # --- Single-stage AR checkpoint ---
         state_dict = ckpt["ema_model"] if (use_ema and "ema_model" in ckpt) else ckpt["model"]
         state_dict = _strip_orig_mod(state_dict)
-        cfg_kwargs = infer_model_config_from_sd(state_dict)
+        train_cfg = ckpt.get("config")
+        if train_cfg and hasattr(train_cfg, "d_model"):
+            cfg_kwargs = _model_config_from_trainconfig(train_cfg)
+            if "delay_emb.weight" in state_dict:
+                cfg_kwargs["n_codebooks"] = state_dict["delay_emb.weight"].shape[0]
+            if "artist_emb.weight" in state_dict:
+                cfg_kwargs["num_artists"] = state_dict["artist_emb.weight"].shape[0]
+            if "melody_head.weight" in state_dict:
+                cfg_kwargs["use_melody_head"] = True
+        else:
+            cfg_kwargs = infer_model_config_from_sd(state_dict)
         model = AudioLM(ModelConfig(**cfg_kwargs)).to(device)
         model.load_state_dict(state_dict, strict=False)
 

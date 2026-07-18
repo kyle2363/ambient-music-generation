@@ -17,7 +17,7 @@ This is a faithful miniature reproduction of **Meta's MusicGen-style** music gen
 | **D** | Diffusion Transformer (DiT) | Trained | Denoises in the latent space via EDM-style diffusion (requires frozen Stage C) |
 | — | DAC decoder | Frozen | Turns predicted codes back into a waveform |
 
-Architecture: **~42.5M params** (10 layers, d_model=576, 12 heads, GQA 4 kv-heads, SwiGLU, RMSNorm, untied lm_head), bf16 + `torch.compile`.
+Architecture: **~114M params** (10 layers, d_model=768, 12 heads, GQA 6 kv-heads, SwiGLU, RMSNorm, untied lm_head), bf16 + `torch.compile`.
 
 Follows MusicGen's design: **delay-pattern flattening** with a single causal Transformer head,
 plus per-codebook-slot embeddings (`delay_emb`). Uses **DAC** (MIT-licensed, higher fidelity) instead of EnCodec.
@@ -73,9 +73,9 @@ Alternative backends (selected via `--mode`):
                                                                                  │
                                                                                  ▼
                                                               ┌──────────────────────────────────────┐
-                                                              │ Transformer LM                        │
-                                                              │ AudioLM (10 layers)                   │
-                                                              │ d_model=576, 12 heads, GQA 4 kv-heads│
+                                                               │ Transformer LM                        │
+                                                               │ AudioLM (10 layers)                   │
+                                                               │ d_model=768, 12 heads, GQA 6 kv-heads│
                                                               │ single lm_head, per-slot delay_emb   │
                                                               │ Input:  [B, T_flat]                  │
                                                               │ Output: [B, T_flat, vocab_size]      │
@@ -175,35 +175,35 @@ DAC **code and pretrained weights are MIT licensed** — suitable for research, 
 class ModelConfig:
     vocab_size:   int = 1025    # 1024 codes + 1 BOS/PAD token
     n_codebooks:  int = 4       # LM_N_CODEBOOKS
-    d_model:      int = 576
-    n_heads:      int = 12      # head_dim = 48
-    n_kv_heads:   int = 4       # GQA — 3:1 KV-head:head ratio
+    d_model:      int = 768
+    n_heads:      int = 12      # head_dim = 64
+    n_kv_heads:   int = 6       # GQA — 2:1 KV-head:head ratio
     n_layers:     int = 10
-    d_ff:         int = 2816    # SwiGLU hidden = int(2/3 × 2816) ≈ 1878
+    d_ff:         int = 6144    # SwiGLU hidden = int(2/3 × 6144) ≈ 4096
     dropout:      float = 0.05
     max_seq_len:  int = 8192    # ~109 s at 75 fps
     rope_theta:   float = 10000.0
     tie_weights:  bool = False  # lm_head NOT tied to token embedding
-    num_artists:  int = 1       # artist-name conditioning embedding size
+    num_artists:  int = 274     # artist-name conditioning embedding size (matched to dataset)
 ```
 
 ### 5.2 Parameter Count
 
 | Component | Shape | Params (approx) |
 |---|---|---|
-| Token embedding | `[1025, 576]` | 590 400 |
-| Delay embedding (`delay_emb`) | `[4, 576]` | 2 304 |
-| Artist embedding (`artist_emb`) | `[274, 576]` | 157 824 |
-| Q projection (×10 layers) | `[576, 576]` × 10 | 3 317 760 |
-| KV projection (×10 layers) | `[576, 2×4×48]=[576,384]` × 10 | 2 211 840 |
-| Output projection (×10) | `[576, 576]` × 10 | 3 317 760 |
-| SwiGLU w1 (×10 layers) | `[576, 1878]` × 10 | 10 817 280 |
-| SwiGLU w3 (×10 layers) | `[576, 1878]` × 10 | 10 817 280 |
-| SwiGLU w2 (×10 layers) | `[1878, 576]` × 10 | 10 817 280 |
-| RMSNorm (×21 = 20 block + 1 final) | `[576]` × 21 | 12 096 |
-| lm_head (untied) | `[576, 1025]` | 590 400 |
+| Token embedding | `[1025, 768]` | 787 200 |
+| Delay embedding (`delay_emb`) | `[4, 768]` | 3 072 |
+| Artist embedding (`artist_emb`) | `[274, 768]` | 210 432 |
+| Q projection (×10 layers) | `[768, 768]` × 10 | 5 898 240 |
+| KV projection (×10 layers) | `[768, 2×6×64]=[768,768]` × 10 | 5 898 240 |
+| Output projection (×10) | `[768, 768]` × 10 | 5 898 240 |
+| SwiGLU w1 (×10 layers) | `[768, 4096]` × 10 | 31 457 280 |
+| SwiGLU w3 (×10 layers) | `[768, 4096]` × 10 | 31 457 280 |
+| SwiGLU w2 (×10 layers) | `[4096, 768]` × 10 | 31 457 280 |
+| RMSNorm (×21 = 20 block + 1 final) | `[768]` × 21 | 16 128 |
+| lm_head (untied) | `[768, 1025]` | 787 200 |
 | Dropout | — | 0 |
-| **Total** | | **~42.7M** |
+| **Total** | | **~114M** |
 
 ### 5.3 Delay-Pattern Codebook Interleaving
 
@@ -227,24 +227,24 @@ The matrix is read column-by-column to form a flat sequence:
 ### 5.4 Component Breakdown
 
 #### Token Embedding
-- Single shared `nn.Embedding(vocab_size=1025, d_model=576)` — one embedding for all codebooks.
+- Single shared `nn.Embedding(vocab_size=1025, d_model=768)` — one embedding for all codebooks.
 - Token ids: 0–1023 = DAC codes; **1024 = BOS and PAD** (shared special token).
 
 #### Delay Embedding (`delay_emb`)
-- `nn.Embedding(n_codebooks=4, d_model=576)` — a learned per-slot embedding added to each flat position.
+- `nn.Embedding(n_codebooks=4, d_model=768)` — a learned per-slot embedding added to each flat position.
 - Slot = `position % n_codebooks`, identifying which codebook the token belongs to.
 - Allows the transformer to distinguish codebook-0 tokens from codebook-3 tokens in the flat stream.
 
 #### Rotary Positional Embedding (RoPE)
-- `RotaryEmbedding(dim=head_dim=48, theta=10000.0, max_seq_len=8192)`.
-- Precomputes `cos_cached`, `sin_cached` buffers of shape `[8192, 24]`.
+- `RotaryEmbedding(dim=head_dim=64, theta=10000.0, max_seq_len=8192)`.
+- Precomputes `cos_cached`, `sin_cached` buffers of shape `[8192, 32]`.
 - Applied to **query and key only** in `CausalSelfAttention`, GPT-NeoX-style interleaved half-rotation.
 - RoPE enables clip-length changes without retraining positional embeddings.
 
 #### CausalSelfAttention (GQA)
 - **Separate Q and KV** projections:
   - `q_proj`: `nn.Linear(d_model, d_model, bias=False)` — 12 query heads.
-  - `kv_proj`: `nn.Linear(d_model, 2 * n_kv_heads * head_dim, bias=False)` — 4 key/value heads (n_kv_heads=4), each head_dim=48.
+  - `kv_proj`: `nn.Linear(d_model, 2 * n_kv_heads * head_dim, bias=False)` — 6 key/value heads (n_kv_heads=6), each head_dim=64.
 - Reshapes q `[B, T, d]` → `[B, n_heads, T, head_dim]`, k/v → `[B, n_kv_heads, T, head_dim]`.
 - Applies RoPE to q and k.
 - **KV head expansion**: `torch.cat([k] * n_rep, dim=1)` to match 12 query heads.
@@ -255,7 +255,7 @@ The matrix is read column-by-column to form a flat sequence:
 
 #### FeedForward (SwiGLU)
 - SwiGLU gated MLP: `Linear(d_model, hidden) × 2 (w1, w3) → F.silu(w1(x)) * w3(x) → Linear(hidden, d_model) (w2)`.
-- `hidden = int(2/3 * d_ff) = 1878`.
+- `hidden = int(2/3 * d_ff) = 4096`.
 - Activation: `F.silu` (Sigmoid Linear Unit). Two dropout layers (one after element-wise gate, one after w2).
 
 #### TransformerBlock
@@ -343,7 +343,7 @@ if artist_ids is not None:
 | Property | Value |
 |---|---|
 | `num_artists` | 274 (273 from dreamscape `Artist - Title` filenames + 1 `__unknown__`) |
-| `artist_emb.shape` | `[274, 576]` = 158k params |
+| `artist_emb.shape` | `[274, 768]` = 210k params |
 | Data source | Only the `train_data/dreamscape/` folder has filenames with `Artist - Title` pattern |
 | Unconditioned folders | Ambiqo, ascendia., trapeia, Union Entertainment, Valley View Records (1,643 files) |
 
@@ -410,18 +410,19 @@ A continuous latent autoencoder that maps discrete DAC token sequences through a
 @dataclass
 class LatentAEConfig:
     vocab_size:    int   = 1025   # 1024 codes + 1 BOS/PAD
-    n_codebooks:   int   = 6
+    n_codebooks:   int   = 4      # LM_N_CODEBOOKS
     d_model:       int   = 1280   # hidden dim for ResBlocks
     latent_dim:    int   = 1024   # latent channel dim
     downsample:    int   = 2      # temporal compression factor
     kl_beta:       float = 1e-4
+    dropout:       float = 0.05
     n_blocks:      int   = 2      # ResBlocks per encoder/decoder side
 ```
 
 #### Architecture
 
 ```
-Input:  codes [B, T, 6]  →  embedding lookup + sum  →  [B, T, d_model]
+Input:  codes [B, T, 4]  →  embedding lookup + sum  →  [B, T, d_model]
   ↓
 Encoder: Conv1d(d_model → latent_dim*2, kernel=1)
   ↓
@@ -433,7 +434,7 @@ UpsampleBlock × N:  ConvTranspose1d (temporal T/downsample → T)
   ↓
 Decoder: Conv1d(latent_dim → d_model), ResBlocks, parallel codebook heads
   ↓
-Output:  logits [B, T, 6, vocab_size]
+Output:  logits [B, T, 4, vocab_size]
 ```
 
 #### Key Components
@@ -454,7 +455,7 @@ def ae_loss(logits, targets, mu, logvar, kl_beta, codebook_weights):
 
 KL beta warms up linearly over `ae_kl_warmup_steps` (default 6000) during training.
 
-### 5.9 Diffusion Transformer (DiT)
+### 5.10 Diffusion Transformer (DiT)
 
 **Implementation:** `src/dit.py`
 
@@ -465,19 +466,19 @@ A bidirectional (non-causal) GQA Transformer with AdaLN-zero modulation (DiT-2 s
 ```python
 @dataclass
 class DiTConfig:
-    latent_dim:    int   = 512
-    d_model:       int   = 768
-    n_heads:       int   = 12
-    n_kv_heads:    int   = 4
-    n_layers:      int   = 8
-    d_ff:          int   = 3072
+    latent_dim:    int   = 512    # AE latent dimension (auto-detected from checkpoint)
+    d_model:       int   = 1024   # transformer width
+    n_heads:       int   = 16
+    n_kv_heads:    int   = 8      # GQA ratio = 2:1
+    n_layers:      int   = 12
+    d_ff:          int   = 4096   # SwiGLU hidden = int(2/3 × 4096) ≈ 2730
     dropout:       float = 0.05
     max_seq_len:   int   = 8192
     rope_theta:    float = 10000.0
     sigma_min:     float = 0.002
     sigma_max:     float = 80.0
-    sigma_loc:     float = -1.4
-    sigma_scale:   float = 1.0
+    sigma_loc:     float = -1.4   # LogNormal mean for train σ
+    sigma_scale:   float = 1.0    # LogNormal scale
 ```
 
 #### Architecture
@@ -506,7 +507,7 @@ Output:  predicted noise ε [B, T, latent_dim]
 - **SelfAttention** — Bidirectional GQA self-attention with RoPE (no KV-cache, `is_causal=False`). Reuses `RotaryEmbedding` from `model.py`.
 - **DiTBlock** — Transformer block with AdaLN-zero modulation. Each block receives conditioning `c` from the timestep MLP.
 
-### 5.10 Diffusion Scheduler
+### 5.11 Diffusion Scheduler
 
 **Implementation:** `src/scheduler.py`
 
@@ -625,7 +626,7 @@ class TrainConfig:
     eval_generate:   bool  = True
     eval_seconds:    float = 6.0
     eval_max_batches: int  = 50
-    log_csv:         str   = "checkpoints/training_log.csv"
+    log_csv:         str | None = None   # auto-generated from out_dir when None
     resume:          str   = None
     num_workers:     int   = 2
     prefetch_factor: int   = 2
@@ -633,6 +634,11 @@ class TrainConfig:
     codebook_weights: tuple = (0.8, 0.9, 1.0, 1.1)   # 4 values, one per codebook
     lr_floor:        float = 0.01     # fraction of peak LR
     mode:            str   = "single"  # single | two_stage | ae | diffusion
+    # AR model architecture overrides (passed to ModelConfig at init)
+    d_model:             int = 768
+    n_heads:             int = 12
+    n_kv_heads:          int = 6
+    d_ff:                int = 6144
     # Two-stage mode
     coarse_codebooks:  int = 2
     fine_codebooks:    int = 4
@@ -663,6 +669,8 @@ class TrainConfig:
     dit_d_ff:          int   = 4096
     subset_n:          int   = 0     # limit dataset to N songs (0 = all)
     target_length:     int   = None  # fixed frame length for all items
+    profile:           bool  = False
+    profile_steps:     int   = 50
 ```
 
 ### 7.2 Optimizer & Schedule
@@ -970,12 +978,12 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 |---|---|---|
 | vocab_size | 1 025 | `src/model.py:ModelConfig` |
 | n_codebooks | **4** | `src/model.py:ModelConfig` |
-| d_model | **576** | `src/model.py:ModelConfig` |
+| d_model | **768** | `src/model.py:ModelConfig` |
 | n_heads | **12** | `src/model.py:ModelConfig` |
-| n_kv_heads | **4** | `src/model.py:ModelConfig` — GQA (3:1 ratio) |
-| head_dim | **48** | d_model ÷ n_heads |
+| n_kv_heads | **6** | `src/model.py:ModelConfig` — GQA (2:1 ratio) |
+| head_dim | **64** | d_model ÷ n_heads |
 | n_layers | **10** | `src/model.py:ModelConfig` |
-| d_ff | **2 816** | `src/model.py:ModelConfig` (SwiGLU hidden = 1 878) |
+| d_ff | **6 144** | `src/model.py:ModelConfig` (SwiGLU hidden = 4 096) |
 | dropout | **0.05** | `src/model.py:ModelConfig` |
 | max_seq_len | **8 192** | `src/model.py:ModelConfig` |
 | rope_theta | 10 000.0 | `src/model.py:ModelConfig` |
@@ -988,7 +996,7 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | lm_head weight tie | **No** (untied) | `src/model.py:AudioLM` |
 | Codebook weight loss | (0.8, 0.9, 1.0, 1.1) | `src/train.py:TrainConfig` |
 | Label smoothing | **0.05** | `src/train.py:TrainConfig` |
-| **~Parameter count** | **~42.5M** | `AudioLM.num_params()` |
+| **~Parameter count** | **~114M** | `AudioLM.num_params()` |
 
 ### 12.3 Training
 
@@ -1009,6 +1017,7 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | Precision | bf16 autocast | `src/train.py:TrainConfig` |
 | torch.compile mode | `"default"` (inductor) | `src/train.py` |
 | EMA decay | 0.999 | `src/train.py:TrainConfig` |
+| patience | 15 (early-stop) | `src/train.py:TrainConfig` |
 | Seed | 42 | `src/train.py:TrainConfig` |
 | Val hold-out | **336** songs | `src/train.py:TrainConfig` |
 | Eval interval | 1 000 steps | `src/train.py:TrainConfig` |
@@ -1020,11 +1029,15 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | Sigma loc (diffusion) | -1.4 | `src/train.py:TrainConfig` |
 | Sigma scale (diffusion) | 1.0 | `src/train.py:TrainConfig` |
 | Min-SNR gamma | 5.0 | `src/train.py:TrainConfig` |
-| DiT d_model override | 1024 | `src/train.py:TrainConfig` |
+| DiT d_model override | 1 024 | `src/train.py:TrainConfig` |
 | DiT n_heads | 16 | `src/train.py:TrainConfig` |
 | DiT n_kv_heads | 8 | `src/train.py:TrainConfig` |
 | DiT n_layers | 12 | `src/train.py:TrainConfig` |
-| DiT d_ff | 4096 | `src/train.py:TrainConfig` |
+| DiT d_ff | 4 096 | `src/train.py:TrainConfig` |
+| subset_n | 0 (0 = all songs) | `src/train.py:TrainConfig` |
+| target_length | None (random per batch) | `src/train.py:TrainConfig` |
+| profile | False | `src/train.py:TrainConfig` |
+| profile_steps | 50 | `src/train.py:TrainConfig` |
 
 ### 12.4 Sampling
 
@@ -1079,7 +1092,9 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 | Parameter | Value | Source |
 |---|---|---|
 | sigma_min | **0.002** | `src/scheduler.py:karras_sigmas` |
-| sigma_max | **80.0** (training), **10.0** (config default) | `src/scheduler.py` / `src/train.py:TrainConfig` |
+| sigma_max | **80.0** (Karras schedule default) | `src/scheduler.py:karras_sigmas` |
+| diff_sigma_max | **10.0** (training default) | `src/train.py:TrainConfig` |
+| eval_sigma_max | **2.0** (eval sampling) | `src/train.py:TrainConfig` |
 | rho (Karras schedule) | **7.0** | `src/scheduler.py:karras_sigmas` |
 | LogNormal loc | **-1.4** | `src/scheduler.py:lognormal_sigma` |
 | LogNormal scale | **1.0** | `src/scheduler.py:lognormal_sigma` |
@@ -1112,7 +1127,7 @@ The GUI enforces a reasonable bound (typically 30 s) and raises `ValueError` on 
 ### Strengths
 
 - **MusicGen-style delay pattern.** Single causal LM head approximates the joint codebook distribution exactly, avoiding the approximation error of parallel heads.
-- **Small and fast.** ~42.5M params, 10 layers, fast enough for real-time beam search on a single consumer GPU.
+- **Small and fast.** ~114M params, 10 layers, fast enough for real-time beam search on a single consumer GPU.
 - **Multiple training backends.** AR via delay-pattern LM (single), coarse-to-fine AR (two-stage, legacy), latent autoencoder (AE), and diffusion Transformer (DiT) — all sharing the same DAC tokenizer and data pipeline.
 - **Production-style training.** EMA with restored weights, step-based resume (handles `_orig_mod` prefixes), periodic checkpointing + eval + sample generation, CSV logging.
 - **Modern GPU path.** GQA + `F.scaled_dot_product_attention` (Flash) + bf16 + `torch.compile`.

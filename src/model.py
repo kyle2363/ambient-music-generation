@@ -32,6 +32,7 @@ class ModelConfig:
     rope_theta: float = 10000.0
     tie_weights: bool = False
     num_artists: int = 1
+    use_melody_head: bool = True
 
     @staticmethod
     def small() -> "ModelConfig":
@@ -45,6 +46,7 @@ class ModelConfig:
             d_ff=256,
             dropout=0.0,
             max_seq_len=512,
+            use_melody_head=False,
         )
 
 
@@ -65,17 +67,31 @@ def infer_model_config_from_sd(sd: dict) -> dict:
     for key in sd:
         if key.endswith("ff.w1.weight"):
             hidden = sd[key].shape[0]
-            kwargs["d_ff"] = int(hidden * 3 / 2)
+            d_ff_guess = int(hidden * 3 / 2)
+            if int((2 / 3) * d_ff_guess) != hidden:
+                d_ff_guess = int(hidden * 3 / 2) + 1
+            if int((2 / 3) * d_ff_guess) != hidden:
+                d_ff_guess = int(hidden * 3 / 2) - 1
+            kwargs["d_ff"] = d_ff_guess
             break
-    # n_heads + n_kv_heads from kv_proj (inferable since kv_proj encodes both)
+    # n_heads + n_kv_heads from kv_proj + rope.inv_freq to validate head_dim
     d_model = kwargs.get("d_model", 768)
+    # Determine actual head_dim from rope.inv_freq if available
+    actual_head_dim = None
+    for key in ("rope.inv_freq", *(f"blocks.{i}.rope.inv_freq" for i in range(20))):
+        if key in sd:
+            actual_head_dim = sd[key].shape[0] * 2
+            break
     for key in sd:
         if key.endswith("attn.kv_proj.weight"):
             kv_dim = sd[key].shape[0]
-            for nh in [12, 16, 8, 24, 6, 10, 20, 4]:
+            candidates = [12, 16, 8, 24, 6, 10, 20, 4, 2, 32]
+            for nh in candidates:
                 if d_model % nh != 0:
                     continue
                 hd = d_model // nh
+                if actual_head_dim is not None and hd != actual_head_dim:
+                    continue
                 if kv_dim % (2 * hd) != 0:
                     continue
                 n_kv = kv_dim // (2 * hd)
@@ -83,6 +99,19 @@ def infer_model_config_from_sd(sd: dict) -> dict:
                     kwargs["n_heads"] = nh
                     kwargs["n_kv_heads"] = n_kv
                     break
+            # If no match found via head_dim, fall back to original logic
+            if "n_heads" not in kwargs and actual_head_dim is None:
+                for nh in candidates:
+                    if d_model % nh != 0:
+                        continue
+                    hd = d_model // nh
+                    if kv_dim % (2 * hd) != 0:
+                        continue
+                    n_kv = kv_dim // (2 * hd)
+                    if nh % n_kv == 0:
+                        kwargs["n_heads"] = nh
+                        kwargs["n_kv_heads"] = n_kv
+                        break
             break
     # n_codebooks from delay_emb or token_emb count
     if "delay_emb.weight" in sd:
@@ -91,11 +120,16 @@ def infer_model_config_from_sd(sd: dict) -> dict:
         n_cb = max(int(k.split(".")[1]) for k in sd
                    if k.startswith("token_emb.")) + 1
         kwargs["n_codebooks"] = n_cb
-    # n_layers from layer count
+    # n_layers from layer count (supports both "layers.N" and "blocks.N" prefixes)
     layer_indices = set()
     for key in sd:
-        if key.startswith("layers.") and "." in key:
-            layer_indices.add(int(key.split(".")[1]))
+        if "." in key:
+            parts = key.split(".")
+            if len(parts) >= 2 and parts[0] in ("layers", "blocks"):
+                try:
+                    layer_indices.add(int(parts[1]))
+                except ValueError:
+                    pass
     if layer_indices:
         kwargs["n_layers"] = max(layer_indices) + 1
     # num_artists from artist_emb
@@ -287,6 +321,8 @@ class AudioLM(nn.Module):
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         if config.tie_weights:
             self.lm_head.weight = self.token_emb.weight
+        if config.use_melody_head:
+            self.melody_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
     # -----------------------------------------------------------------------
     #  Transformer body

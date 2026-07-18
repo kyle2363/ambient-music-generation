@@ -50,7 +50,7 @@ Always invoke via the project venv interpreter so imports resolve:
 - Build artist map (extracts Artist - Title from dreamscape filenames; needed for artist conditioning):
   `python -m src.dataset --build-artist-map --audio_dir train_data`
 - Train (with artist conditioning — requires artist_map.json in cache_dir):
-  `python -m src.train --batch_size 8 --grad_accum 4 --max_steps 50000 --lr 3e-4 --out_dir checkpoints [--resume path.pt] [--no-compile]`
+  `python -m src.train --batch_size 8 --grad_accum 4 --max_steps 50000 --lr 3e-4 --out_dir checkpoints [--resume path.pt] [--no-compile] [--melody_loss_weight 0.3] [--no-curriculum]`
 - Train two-stage (coarse→fine):
   `python -m src.train --mode two_stage --coarse_codebooks 2 --fine_codebooks 4 --max_steps 50000`
 - Train latent autoencoder:
@@ -80,6 +80,18 @@ CLI defaults differ from `TrainConfig` dataclass defaults: CLI
   `eval_every=1000`; `val_size=336`; `eval_max_batches=50`; `max_steps=50000`; `warmup_steps=2000`;
   `eval_seconds=6.0`; cosine LR from `3e-4` to `0.1×` floor; grad clip `max_norm=1.0`.
 - `codebook_weights` default: `(0.8, 0.9, 1.0, 1.1)` (4 values, one per codebook).
+  **Note**: `train_step()` now actually applies these weights (Ph.1 fix). Previously the
+  loss was a flat mean across all codebooks — weights were decorative.
+- **Curriculum learning** (Ph.2, `--no-curriculum` to disable): codebook weights start
+  heavily skewed toward cb0 (2.0, 0.5, 0.25, 0.125) for the first 30% of training,
+  linearly transition to (0.8, 1.0, 1.0, 1.0) by 70%, and stay there. See
+  `get_curriculum_weights()` in `src/train.py:188`.
+- **Melody head** (Ph.3, `--melody_loss_weight 0.3`): `AudioLM.melody_head` is a
+  separate `Linear(d_model, vocab_size)` that predicts cb0 tokens only. Its CE loss
+  is added to the main weighted CE loss as an auxiliary signal, forcing the shared
+  transformer body to learn melody-relevant features. The melody head is created only
+  when `melody_loss_weight > 0` (`ModelConfig.use_melody_head`); at inference it's
+  unused. Default weight 0.3. Old checkpoints load with `strict=False`.
 - **Artist conditioning**: `artist_emb.weight` added to model; CFG dropout (10%
   → null) during training. Artist map (`artist_map.json`) in `CACHE_DIR`.
   `train_step()` accepts `artist_ids` tensor; dataset yields `(codes, artist_id)`.
@@ -113,7 +125,7 @@ it or checkpoints will fail to unpickle.
 - `tests/test_roundtrip.py` auto-skips its end-to-end case when no audio is
   found under `instrumentals/` (otherwise uses the first `.mp3/.flac/.wav/.ogg`
   there). Override with the `AUDIO_TEST_PATH` env var.
-- `tests/test_model.py` asserts the param count is within [25M, 100M] — keep
+- `tests/test_model.py` asserts the param count is within [25M, 120M] — keep
   `ModelConfig` defaults in that range when editing.
 - KV-cache (`use_cache=True`) generation is asserted bit-identical to
   re-feeding the full sequence at `temperature=0` (`test_generate.py`,

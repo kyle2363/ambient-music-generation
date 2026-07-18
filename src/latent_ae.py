@@ -1,8 +1,8 @@
 """
 latent_ae.py — Latent Autoencoder for DAC code sequences.
 
-Maps [B, T, 6] discrete DAC tokens → continuous latent [B, T/2, 768]
-→ reconstructed [B, T, 6, vocab] logits.  2× temporal compression.
+Maps [B, T, 4] discrete DAC tokens → continuous latent [B, T/2, 1024]
+→ reconstructed [B, T, 4, vocab] logits.  2× temporal compression.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from .encode import CODEBOOK_SIZE, LM_N_CODEBOOKS
 @dataclass
 class LatentAEConfig:
     vocab_size: int = CODEBOOK_SIZE + 1   # 1025  (1024 codes + 1 BOS/PAD)
-    n_codebooks: int = LM_N_CODEBOOKS     # 6
+    n_codebooks: int = LM_N_CODEBOOKS     # 4
     d_model: int = 1280
     latent_dim: int = 1024
     downsample: int = 2                   # 2× temporal compression

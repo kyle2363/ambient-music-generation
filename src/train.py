@@ -126,9 +126,12 @@ class TrainConfig:
     prefetch_factor: int = 2
     no_compile: bool = False
     codebook_weights: tuple = (0.8, 0.9, 1.0, 1.1)
+    curriculum_enabled: bool = True       # Phase 2: dynamically schedule codebook weights
+    melody_loss_weight: float = 0.3       # Phase 3: auxiliary melody-head loss weight (0=off)
     lr_floor: float = 0.01
     mode: str = "single"
     d_model: int = 768
+    n_layers: int = 10
     n_heads: int = 12
     n_kv_heads: int = 6
     d_ff: int = 6144
@@ -183,6 +186,29 @@ def get_lr(step: int, config: TrainConfig, peak_lr: float | None = None) -> floa
 # ============================================================================
 #  Train one step (forward + backward, no optimizer step)
 # ============================================================================
+def get_curriculum_weights(step: int, max_steps: int, n_q: int = 4) -> tuple:
+    """Curriculum learning schedule for codebook weights.
+
+    Phase 1 (0-30%): heavily favor cb0 (melody scaffold)
+    Phase 2 (30-70%): linear transition to balanced
+    Phase 3 (70-100%): nearly balanced (slight cb0 preference)
+    """
+    if n_q != 4:
+        return (1.0,) * n_q
+    progress = step / max(max_steps, 1)
+    if progress < 0.075:
+        return (2.0, 0.5, 0.25, 0.125)
+    elif progress < 0.35:
+        t = (progress - 0.075) / 0.275
+        w0 = 2.0 - t * 1.2
+        w1 = 0.5 + t * 0.5
+        w2 = 0.25 + t * 0.75
+        w3 = 0.125 + t * 0.875
+        return (w0, w1, w2, w3)
+    else:
+        return (0.8, 1.0, 1.0, 1.0)
+
+
 def train_step(
     model: AudioLM,
     tokens: torch.Tensor,
@@ -192,15 +218,15 @@ def train_step(
     artist_ids: torch.Tensor | None = None,
     cfg_dropout_prob: float = 0.1,
     codebook_weights: tuple | None = None,
+    melody_loss_weight: float = 0.0,
 ) -> tuple[torch.Tensor, list[torch.Tensor] | None]:
-    """​Delay-pattern training step with CFG artist conditioning.
+    """Delay-pattern training step with CFG + codebook weights + optional melody loss.
 
     tokens: [B, T, n_q] — parallel codes.
     artist_ids: [B] long tensor of artist IDs, or None.
     cfg_dropout_prob: probability of dropping to null conditioning (default 0.1).
-
-    Builds the flat delay input, feeds through model, computes CE loss
-    ignoring pad positions in the target.
+    codebook_weights: per-codebook CE weight (applied after grouping).
+    melody_loss_weight: weight for auxiliary melody-head loss on cb0 (0 = disabled).
 
     Returns (loss, per_cb_losses) where per_cb_losses is a list of n_q
     scalar tensors (one per codebook) or None when n_q info is unavailable.
@@ -214,14 +240,13 @@ def train_step(
         artist_ids[drop_mask] = 0
 
     # Build flat delay sequence [B, (T + n_q - 1) * n_q]
-    # tokens is [B, T, n_q]; build_delay_input expects [B, n_q, T]
     codes = tokens.transpose(1, 2)
     flat = build_delay_input(codes, pad_token)
 
-    logits = model(flat[:, :-1], artist_ids=artist_ids)
+    # Get hiddens (for melody_head) and logits in one pass
+    h = model.body_forward(flat[:, :-1], artist_ids=artist_ids)
+    logits = model.lm_head(h)
     tgt = flat[:, 1:]
-
-    # Mask out pad positions in the target
     tgt = tgt.masked_fill(tgt == pad_token, pad_token)
 
     # Per-element CE so we can group by codebook
@@ -233,17 +258,36 @@ def train_step(
         reduction="none",
     )
     valid_mask = (tgt != pad_token).reshape(-1)
-    loss = ce_all[valid_mask].mean()
+    ce_valid = ce_all[valid_mask]
 
     # Group per-element losses by codebook: target position p → codebook (p+1) % n_q
     T_flat = tgt.shape[1]
     positions = torch.arange(T_flat, device=tgt.device)
     cb_idx = ((positions + 1) % n_q).unsqueeze(0).expand(B, -1).reshape(-1)[valid_mask]
-    ce_valid = ce_all[valid_mask]
     per_cb = []
     for k in range(n_q):
         mask_k = cb_idx == k
         per_cb.append(ce_valid[mask_k].mean() if mask_k.sum() > 0 else torch.tensor(0.0, device=tgt.device))
+
+    if codebook_weights is not None:
+        loss = sum(w * l for w, l in zip(codebook_weights, per_cb)) / sum(codebook_weights)
+    else:
+        loss = ce_valid.mean()
+
+    # Melody auxiliary loss: melody_head predicts cb0 tokens only
+    if melody_loss_weight > 0 and hasattr(model, "melody_head") and model.melody_head is not None:
+        melody_logits = model.melody_head(h)
+        mel_ce = F.cross_entropy(
+            melody_logits.reshape(-1, melody_logits.size(-1)),
+            tgt.reshape(-1),
+            ignore_index=pad_token,
+            label_smoothing=label_smooth,
+            reduction="none",
+        )
+        mel_valid = mel_ce[valid_mask]
+        mel_cb0_mask = cb_idx == 0
+        if mel_cb0_mask.sum() > 0:
+            loss = loss + melody_loss_weight * mel_valid[mel_cb0_mask].mean()
 
     return loss, per_cb
 
@@ -503,9 +547,10 @@ def train(config: TrainConfig) -> None:
                 _all.update(_artists)
             num_artists = len(_all) + 1
         raw_model = AudioLM(ModelConfig(
-            d_model=config.d_model, n_heads=config.n_heads,
-            n_kv_heads=config.n_kv_heads, d_ff=config.d_ff,
-            num_artists=num_artists,
+            d_model=config.d_model, n_layers=config.n_layers,
+            n_heads=config.n_heads, n_kv_heads=config.n_kv_heads,
+            d_ff=config.d_ff, num_artists=num_artists,
+            use_melody_head=(config.melody_loss_weight > 0),
         )).to(device)
 
     if config.mode == "diffusion":
@@ -639,9 +684,10 @@ def train(config: TrainConfig) -> None:
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
             ema_model = AudioLM(ModelConfig(
-                d_model=config.d_model, n_heads=config.n_heads,
-                n_kv_heads=config.n_kv_heads, d_ff=config.d_ff,
-                num_artists=num_artists,
+                d_model=config.d_model, n_layers=config.n_layers,
+                n_heads=config.n_heads, n_kv_heads=config.n_kv_heads,
+                d_ff=config.d_ff, num_artists=num_artists,
+                use_melody_head=(config.melody_loss_weight > 0),
             )).to(device)
         if config.resume and "ema_model" in ckpt:
             ema_sd = ckpt["ema_model"]
@@ -734,11 +780,14 @@ def train(config: TrainConfig) -> None:
                     for i, cb_val in enumerate(per_cb):
                         running_per_cb[i] += cb_val.detach()
                 else:
+                    cb_weights = (get_curriculum_weights(step, config.max_steps, n_cb)
+                                  if config.curriculum_enabled else config.codebook_weights)
                     loss, per_cb = train_step(model, tokens, mask,
                                             pad_token=CODEBOOK_SIZE,
                                             label_smooth=config.label_smooth,
                                             artist_ids=artist_ids,
-                                            codebook_weights=config.codebook_weights)
+                                            codebook_weights=cb_weights,
+                                            melody_loss_weight=config.melody_loss_weight)
                     if running_per_cb is None:
                         running_per_cb = [torch.zeros_like(x) for x in per_cb]
                     for i, cb_val in enumerate(per_cb):
@@ -1060,6 +1109,8 @@ def _cli() -> None:
                         "  (requires --ae_checkpoint)")
     parser.add_argument("--d_model", type=int, default=768,
                         help="Transformer width (default 768)")
+    parser.add_argument("--n_layers", type=int, default=10,
+                        help="Number of transformer layers (default 10)")
     parser.add_argument("--n_heads", type=int, default=12,
                         help="Number of attention heads (default 12)")
     parser.add_argument("--n_kv_heads", type=int, default=6,
@@ -1116,6 +1167,10 @@ def _cli() -> None:
                         help="Number of coarse codebooks (two-stage mode, default 2)")
     parser.add_argument("--fine_codebooks", type=int, default=4,
                         help="Number of fine codebooks (two-stage mode, default 4)")
+    parser.add_argument("--no-curriculum", action="store_true",
+                        help="Disable curriculum learning for codebook weights")
+    parser.add_argument("--melody_loss_weight", type=float, default=0.3,
+                        help="Weight for auxiliary melody-head cb0 loss (0=off, default 0.3)")
     parser.add_argument("--profile", action="store_true",
                         help="Run with lightweight CUDA-event profiling and exit after --profile_steps")
     parser.add_argument("--profile_steps", type=int, default=50,
@@ -1133,8 +1188,11 @@ def _cli() -> None:
         no_compile=args.no_compile,
         lr_floor=args.lr_floor,
         codebook_weights=tuple(args.codebook_weights),
+        curriculum_enabled=not args.no_curriculum,
+        melody_loss_weight=args.melody_loss_weight,
         mode=args.mode,
         d_model=args.d_model,
+        n_layers=args.n_layers,
         n_heads=args.n_heads,
         n_kv_heads=args.n_kv_heads,
         d_ff=args.d_ff,
