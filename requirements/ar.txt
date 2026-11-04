@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.13.0+cu130
+torchaudio==2.11.0+cu130
+numpy==2.4.6
+descript-audio-codec==1.0.0
+soundfile==0.14.0
+tqdm==4.68.3
+# audiotools declares this constraint; do not inherit the shared environment.
+protobuf==3.19.6
+tensorboard==2.20.0

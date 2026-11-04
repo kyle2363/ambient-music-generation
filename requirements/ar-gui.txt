@@ -1,0 +1,2 @@
+-r ar.txt
+gradio==6.19.0

@@ -1,0 +1,71 @@
+{
+  "purpose": "Memorization/correctness only; not general music quality",
+  "runs": [
+    {
+      "seed": 42,
+      "steps": 1000,
+      "training_ce": 7.847944516470307e-09,
+      "free_generation_token_accuracy": 1.0,
+      "cache_argmax_equal": true,
+      "cache_max_logit_difference": 1.1444091796875e-05,
+      "passed": true,
+      "source_fingerprint": "0f3f73e558021473550c6db025607a7d2e81bb784ea0091609efeb8bcff124ed",
+      "descriptor": [
+        {
+          "group": "003b192e2384239baf73d6602e40e25eff503555bb63ffa8066a482a7caa8a97",
+          "start": 750
+        }
+      ],
+      "training_elapsed_seconds": 36.75625679999939,
+      "peak_allocated_mib": 118.84521484375
+    },
+    {
+      "seed": 43,
+      "steps": 1000,
+      "training_ce": 3.725289587919178e-08,
+      "free_generation_token_accuracy": 1.0,
+      "cache_argmax_equal": true,
+      "cache_max_logit_difference": 9.5367431640625e-06,
+      "passed": true,
+      "source_fingerprint": "0f3f73e558021473550c6db025607a7d2e81bb784ea0091609efeb8bcff124ed",
+      "descriptor": [
+        {
+          "group": "003b192e2384239baf73d6602e40e25eff503555bb63ffa8066a482a7caa8a97",
+          "start": 750
+        }
+      ],
+      "training_elapsed_seconds": 37.23050809999768,
+      "peak_allocated_mib": 133.671875
+    }
+  ],
+  "pilot_started": false,
+  "full_training_started": false,
+  "dataset": {
+    "fingerprint": "8b06ee92937525535a3708bcc239709c5f43b51e49e84c07c27ed44b61cb7e9b",
+    "source_groups": 5644,
+    "unique_hours": 234.04420740740738,
+    "split_sizes": {
+      "train": 5079,
+      "val": 282,
+      "test": 283
+    },
+    "deduplication": {
+      "input_entries": 5690,
+      "unique_encoded_payloads": 5668,
+      "unique_source_groups": 5644,
+      "representative": "earliest_cache_offset"
+    }
+  },
+  "end_to_end_cli_audio": {
+    "sample_rate": 24000,
+    "samples": 96000,
+    "max_difference_from_codec_reference": 0.0
+  },
+  "remaining_gates": [
+    "codec listening review",
+    "eight-clip memorization",
+    "pilot training after user readiness",
+    "main training after user readiness",
+    "musical review and frozen-checkpoint test evaluation"
+  ]
+}

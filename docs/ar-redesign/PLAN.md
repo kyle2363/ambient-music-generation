@@ -1,6 +1,6 @@
 # AR music generator redesign
 
-Prepared November 4, 2026. Status: baseline preserved; feasibility probes completed; production redesign not implemented.
+Prepared November 4, 2026. Updated status: AR-only runtime implemented, 39 regression tests and two bounded production memorization checks passed. Eight-clip memorization, listening review, pilot/main training, and final quality evaluation remain pending. See `IMPLEMENTATION.md` for delivered work and resource coordination.
 
 ## Recommendation and preserved baseline
 
