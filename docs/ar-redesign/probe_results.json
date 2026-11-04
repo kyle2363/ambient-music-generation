@@ -1,0 +1,111 @@
+{
+  "baseline_commit": "7e07be4",
+  "purpose": "Single-clip memorization and train/inference consistency; not generalization or musical-quality evaluation",
+  "seed": 42,
+  "frames": 300,
+  "audio_seconds": 4,
+  "song_stem": "d0eb01f8d46b3f5f",
+  "song_start_frame": 750,
+  "torch": "2.13.0+cu130",
+  "device": "NVIDIA GeForce RTX 5080 Laptop GPU",
+  "runs": [
+    {
+      "kind": "production_flat",
+      "parameters": 1641344,
+      "steps": 140,
+      "train_seconds": 9.170411300001433,
+      "peak_allocated_mib": 162.8681640625,
+      "train_ce": 0.009807901456952095,
+      "validation_path_ce": 0.20426924526691437,
+      "teacher_forced_accuracy": 1.0,
+      "free_generation_token_accuracy": 0.050833333283662796,
+      "free_generation_per_codebook_accuracy": [
+        0.1366666704416275,
+        0.02666666731238365,
+        0.019999999552965164,
+        0.019999999552965164
+      ],
+      "generation_seconds_including_cache_check": 3.7014484999999695,
+      "full_vs_cached_logits_max_difference": null,
+      "full_vs_cached_greedy_equal": null,
+      "trace": [
+        {
+          "step": 1,
+          "loss": 7.334339141845703
+        },
+        {
+          "step": 100,
+          "loss": 0.017316050827503204
+        }
+      ]
+    },
+    {
+      "kind": "corrected_flat",
+      "parameters": 1247744,
+      "steps": 188,
+      "train_seconds": 2.307176199999958,
+      "peak_allocated_mib": 160.97509765625,
+      "train_ce": 0.00985669158399105,
+      "validation_path_ce": 0.00985669158399105,
+      "teacher_forced_accuracy": 1.0,
+      "free_generation_token_accuracy": 1.0,
+      "free_generation_per_codebook_accuracy": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "generation_seconds_including_cache_check": 3.31963149999865,
+      "full_vs_cached_logits_max_difference": null,
+      "full_vs_cached_greedy_equal": null,
+      "trace": [
+        {
+          "step": 1,
+          "loss": 7.11904764175415
+        },
+        {
+          "step": 100,
+          "loss": 0.02739737741649151
+        }
+      ]
+    },
+    {
+      "kind": "delayed_parallel",
+      "parameters": 2033792,
+      "steps": 308,
+      "train_seconds": 4.099205400001665,
+      "peak_allocated_mib": 127.1591796875,
+      "train_ce": 0.00990330707281828,
+      "validation_path_ce": 0.00990330707281828,
+      "teacher_forced_accuracy": 1.0,
+      "free_generation_token_accuracy": 1.0,
+      "free_generation_per_codebook_accuracy": [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "generation_seconds_including_cache_check": 1.8874404000016511,
+      "full_vs_cached_logits_max_difference": 8.58306884765625e-06,
+      "full_vs_cached_greedy_equal": true,
+      "trace": [
+        {
+          "step": 1,
+          "loss": 7.100085258483887
+        },
+        {
+          "step": 100,
+          "loss": 0.06847076117992401
+        },
+        {
+          "step": 200,
+          "loss": 0.020242489874362946
+        },
+        {
+          "step": 300,
+          "loss": 0.010395859368145466
+        }
+      ]
+    }
+  ]
+}

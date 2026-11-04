@@ -1,0 +1,28 @@
+[
+  {
+    "seconds": 8,
+    "batch_size": 4,
+    "parameters": 41964032,
+    "dtype": "bf16 autocast, fp32 parameters",
+    "compiled": false,
+    "steps": 12,
+    "warm_step_median_seconds": 0.04921140000078594,
+    "peak_allocated_mib": 1739.6025390625,
+    "peak_reserved_mib": 1890.0,
+    "loss_start": 7.090713024139404,
+    "loss_end": 3.9448347091674805
+  },
+  {
+    "seconds": 20,
+    "batch_size": 4,
+    "parameters": 41964032,
+    "dtype": "bf16 autocast, fp32 parameters",
+    "compiled": false,
+    "steps": 12,
+    "warm_step_median_seconds": 0.0982932000006258,
+    "peak_allocated_mib": 3145.57080078125,
+    "peak_reserved_mib": 3534.0,
+    "loss_start": 5.673373699188232,
+    "loss_end": 4.066199779510498
+  }
+]
