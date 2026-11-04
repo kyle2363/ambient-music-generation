@@ -1,0 +1,31 @@
+# Install torch + torchaudio FIRST from the CUDA 12.6 index:
+#   python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126
+# Then install the rest from this file:
+#   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# Core
+numpy
+scipy
+einops
+tqdm
+
+# Audio
+soundfile
+descript-audio-codec
+librosa
+pedalboard
+pyloudnorm
+
+# ML / training
+torch-stoi
+tensorboard
+
+# Metrics
+torchmetrics[audio]
+torchvggish
+
+# GUI (optional)
+gradio
+
+# Plotting (optional)
+matplotlib

@@ -58,7 +58,7 @@ Always invoke via the project venv interpreter so imports resolve:
 - Train diffusion (DiT, requires frozen AE checkpoint):
   `python -m src.train --mode diffusion --ae_checkpoint checkpoints_ae/lm_best.pt --max_steps 20000`
 - Generate from a checkpoint (with optional artist conditioning + CFG):
-  `python -m src.generate --checkpoint checkpoints/lm_best.pt --out out.wav --seconds 10 --temperature 1.0 --top_p 0.9 --top_k 0 [--seed N] [--use_ema] [--device cuda] [--artist "Artist Name"] [--guidance_scale 3.0]`
+  `python -m src.generate --checkpoint checkpoints/lm_best.pt --out out.wav --seconds 10 --temperature 1.0 --top_p 0.9 --top_k 0 [--seed N] [--use_ema] [--device cuda] [--artist "Artist Name"] [--guidance_scale 3.0] [--eval]`
 - Generate from diffusion checkpoint:
   `python -m src.generate --checkpoint checkpoints_dit/lm_best.pt --ae_checkpoint checkpoints_ae/lm_best.pt --n_steps 30 --out out.wav`
 - Codec round-trip CLI:
@@ -66,6 +66,12 @@ Always invoke via the project venv interpreter so imports resolve:
 - AE reconstruction comparison:
   `python -m src.reconstruct --checkpoint checkpoints_ae/lm_best.pt --in audio.mp3 --out_dir recon_out`
 - GUI: `python -m src.gui`
+- Precompute FAD reference stats (one-time, required before ``--eval``):
+  `python -m src.eval --precompute-ref --audio_dir train_data --device cuda`
+- Evaluate a single WAV against cached reference:
+  `python -m src.eval --generated out.wav`
+- Generate + auto-evaluate FAD:
+  `python -m src.generate --checkpoint checkpoints/lm_best.pt --out out.wav --eval`
 
 CLI defaults differ from `TrainConfig` dataclass defaults: CLI
 `--batch_size 8 --grad_accum 4`; dataclass defaults `batch_size=16`,
@@ -154,6 +160,7 @@ Key source files:
 - `src/dataset.py` — precompute cache + AudioCodeDataset + artist map extraction
 - `src/train.py` — training loop (4 modes: single, two_stage, ae, diffusion)
 - `src/generate.py` — AR sampling (with CFG) + diffusion sampling + DAC decode
+- `src/eval.py` — FAD (Fréchet Audio Distance) evaluation via VGGish
 - `src/reconstruct.py` — AE reconstruction comparison CLI
 - `src/augment.py` — waveform augmentation (pitch shift, time stretch, EQ)
 - `plot_training.py` — loss/LR plotting from CSV logs

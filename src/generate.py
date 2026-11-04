@@ -114,6 +114,8 @@ def _sample_delay(
     bos = torch.full((1, n_q), CODEBOOK_SIZE, dtype=torch.long, device=device)
     bos[..., 0] = CODEBOOK_SIZE // 2
 
+    has_code_cond = getattr(model, 'code_cond_emb', None) is not None
+
     if use_cache:
         null_artist = torch.zeros(1, dtype=torch.long, device=device)
         real_artist = torch.tensor([artist_id], dtype=torch.long, device=device) if use_cfg else None
@@ -124,9 +126,17 @@ def _sample_delay(
         else:
             h_c, kvs_c = model.body_forward(bos, past_kvs=[], artist_ids=real_artist)
 
-        generated: list[torch.Tensor] = []
-
+        ctx = bos
+        gen_ids: list[int] = []
         for pos in range(n_q, total_tokens):
+            slot = pos % n_q
+            if slot > 0 and has_code_cond:
+                cond_sum = 0
+                for j in range(slot):
+                    cond_token = ctx[:, pos - slot + j]
+                    cond_sum = cond_sum + model.code_cond_emb[j](cond_token)
+                h_c[:, -1:] = h_c[:, -1:] + cond_sum.unsqueeze(1) / (slot ** 0.5)
+
             if use_cfg:
                 logits_u = model.lm_head(h_u[:, -1:])
                 logits_c = model.lm_head(h_c[:, -1:])
@@ -134,8 +144,12 @@ def _sample_delay(
             else:
                 logits = model.lm_head(h_c[:, -1:])
 
-            token = _sample_logits(logits[:, 0], temperature, top_k, top_p, rep_penalty=rep_penalty)
-            generated.append(token)
+            gen_t = torch.tensor([gen_ids], device=device, dtype=torch.long) if gen_ids else None
+            token = _sample_logits(logits[:, 0], temperature, top_k, top_p,
+                                   generated_tokens=gen_t, rep_penalty=rep_penalty)
+            ctx = torch.cat([ctx, token], dim=1)
+            if rep_penalty != 1.0:
+                gen_ids.append(token.item())
 
             if pos < total_tokens - 1:
                 if use_cfg:
@@ -144,24 +158,40 @@ def _sample_delay(
                 else:
                     h_c, kvs_c = model.body_forward(token, past_kvs=kvs_c, artist_ids=real_artist)
 
-        flat = torch.cat([bos, torch.cat(generated, dim=1)], dim=1)
+        flat = ctx
     else:
         ctx = bos
         null_artist = torch.zeros(1, dtype=torch.long, device=device)
         real_artist = torch.tensor([artist_id], dtype=torch.long, device=device) if use_cfg else None
+        gen_ids: list[int] = []
 
         for pos in range(n_q, total_tokens):
             if use_cfg:
                 h_u = model.body_forward(ctx, artist_ids=null_artist)
                 h_c = model.body_forward(ctx, artist_ids=real_artist)
+                slot = pos % n_q
+                if slot > 0 and has_code_cond:
+                    for j in range(slot):
+                        cond_token = ctx[:, pos - slot + j]
+                        h_u[:, -1:] = h_u[:, -1:] + model.code_cond_emb[j](cond_token).unsqueeze(0) / (slot ** 0.5)
+                        h_c[:, -1:] = h_c[:, -1:] + model.code_cond_emb[j](cond_token).unsqueeze(0) / (slot ** 0.5)
                 logits_uncond = model.lm_head(h_u[:, -1:])
                 logits_cond = model.lm_head(h_c[:, -1:])
                 logits = logits_uncond + guidance_scale * (logits_cond - logits_uncond)
             else:
                 h = model.body_forward(ctx, artist_ids=real_artist)
+                slot = pos % n_q
+                if slot > 0 and has_code_cond:
+                    for j in range(slot):
+                        cond_token = ctx[:, pos - slot + j]
+                        h[:, -1:] = h[:, -1:] + model.code_cond_emb[j](cond_token).unsqueeze(0) / (slot ** 0.5)
                 logits = model.lm_head(h[:, -1:])
-            token = _sample_logits(logits[:, 0], temperature, top_k, top_p, rep_penalty=rep_penalty)
+            gen_t = torch.tensor([gen_ids], device=device, dtype=torch.long) if gen_ids else None
+            token = _sample_logits(logits[:, 0], temperature, top_k, top_p,
+                                   generated_tokens=gen_t, rep_penalty=rep_penalty)
             ctx = torch.cat([ctx, token], dim=1)
+            if rep_penalty != 1.0:
+                gen_ids.append(token.item())
         flat = ctx
 
     # Convert back to parallel codes
@@ -456,6 +486,22 @@ def decode_from_z(
 # ============================================================================
 #  CLI
 # ============================================================================
+def _maybe_eval(wav: torch.Tensor, args) -> None:
+    """Compute FAD if ``--eval`` was passed."""
+    if not getattr(args, 'eval', False):
+        return
+    try:
+        from .eval import compute_fad
+    except ImportError:
+        print("  FAD: eval.py not available (skipping)")
+        return
+    try:
+        fad = compute_fad(wav, sample_rate=24000, device=args.device)
+        print(f"  FAD: {fad:.4f}")
+    except Exception as exc:
+        print(f"  FAD error: {exc}")
+
+
 def _cli() -> None:
     import sys as _sys
 
@@ -488,6 +534,9 @@ def _cli() -> None:
     parser.add_argument("--n_steps", type=int, default=30)
     parser.add_argument("--latent_scale", type=float, default=1.0)
     parser.add_argument("--sigma_max", type=float, default=2.0)
+    # Evaluation
+    parser.add_argument("--eval", action="store_true",
+                        help="Compute FAD against cached reference stats after generation")
     args = parser.parse_args()
 
     ckpt = torch.load(args.checkpoint, map_location=args.device)
@@ -559,6 +608,7 @@ def _cli() -> None:
         wav = decode_from_z(z, ae, seconds=args.seconds, device=args.device)
         save_audio(wav, args.out, sample_rate=24000)
         print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
+        _maybe_eval(wav, args)
         return
 
     elif "coarse" in ckpt:
@@ -660,6 +710,7 @@ def _cli() -> None:
                          guidance_scale=args.guidance_scale)
     save_audio(wav, args.out, sample_rate=24000)
     print(f"wrote {args.out}  ({wav.shape[-1]} samples)")
+    _maybe_eval(wav, args)
 
 
 if __name__ == "__main__":

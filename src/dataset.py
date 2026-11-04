@@ -22,6 +22,7 @@ from .encode import (
     LM_N_CODEBOOKS,
     FRAME_RATE,
     encode_audio,
+    decode_audio,
     load_audio,
 )
 
@@ -284,8 +285,10 @@ def precompute_cache(
                     "n_q": cached_n_q, "dtype": "int16",
                     "frames": offset_frames, "songs": all_entries,
                 }
-                with open(idx_path, "w") as fh:
+                tmp_path = idx_path.with_suffix(".index.tmp.json")
+                with open(tmp_path, "w") as fh:
                     json.dump(meta, fh)
+                tmp_path.replace(idx_path)
 
     finally:
         if f_out is not None:
@@ -328,6 +331,7 @@ class AudioCodeDataset(Dataset):
         max_items: int = 0,
         target_lengths: tuple[int, ...] = SUPPORTED_LENGTHS,
         length_weights: tuple[float, ...] | None = None,
+        n_codebooks: int | None = None,
     ):
         import json
 
@@ -342,13 +346,14 @@ class AudioCodeDataset(Dataset):
 
         with open(idx_path, "r") as fh:
             meta = json.load(fh)
-        self._n_q = int(meta["n_q"])
+        self._n_q_actual = int(meta["n_q"])
+        self._n_q = n_codebooks if n_codebooks is not None else self._n_q_actual
         total_frames = int(meta["frames"])
         all_songs = meta.get("songs", meta.get("files", []))
         np_dtype = np.dtype(meta.get("dtype", "int16"))
         self._memmap = np.memmap(
             str(bin_path), dtype=np_dtype, mode="r",
-            shape=(total_frames, self._n_q),
+            shape=(total_frames, self._n_q_actual),
         )
 
         # ---- artist map ----
@@ -407,7 +412,7 @@ class AudioCodeDataset(Dataset):
         # ---- RMS weights for biased sampling ----
         rms_vals = np.array([s["rms"] for s in self._songs], dtype=np.float64)
         rms_vals = np.maximum(rms_vals, 1e-6)
-        self._song_weights = rms_vals ** 2  # quadratic bias toward loud
+        self._song_weights = rms_vals ** 1.0  # linear bias toward loud (was ** 2)
         self._song_weights /= self._song_weights.sum()
 
         # ---- frame targets ----
@@ -446,6 +451,8 @@ class AudioCodeDataset(Dataset):
 
         arr = np.array(self._memmap[off + start:off + start + n_read], dtype=np.int64)
         codes = torch.from_numpy(arr).long()
+        if self._n_q < self._n_q_actual:
+            codes = codes[:, :self._n_q]
 
         if T_total < target_frames:
             pad = torch.full((target_frames - T_total, self._n_q), CODEBOOK_SIZE, dtype=torch.long)
@@ -518,12 +525,202 @@ def collate_fn(
 
 
 # ============================================================================
+#  Augment existing cache  (post-hoc, decode-augment-reencode)
+# ============================================================================
+def augment_cache(
+    cache_dir: str | Path = CACHE_DIR,
+    bandwidth: float = LM_BANDWIDTH,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    augment_seed: int = 42,
+    max_seconds: int = 600,
+) -> None:
+    """Decode each cache entry, apply waveform augmentation, re-encode.
+
+    Appends new entries to ``cache.bin`` / ``cache.index.json`` with
+    the ``_aug1`` stem suffix.  Skips stems that already end in ``_aug1``
+    so re-running is idempotent.
+
+    Skips songs longer than *max_seconds* to keep VRAM bounded.
+    """
+    import hashlib
+    import json
+    from .augment import augment_wav
+
+    cache_dir = Path(cache_dir)
+    bin_path = cache_dir / "cache.bin"
+    idx_path = cache_dir / "cache.index.json"
+
+    if not bin_path.exists() or not idx_path.exists():
+        print("Cache not found; run `python -m src.dataset` first.")
+        return
+
+    with open(idx_path, "r") as fh:
+        meta = json.load(fh)
+    n_q = meta["n_q"]
+    total_frames = meta["frames"]
+    dtype = np.dtype(meta.get("dtype", "int16"))
+    entries: list[dict] = meta.get("songs", [])
+
+    existing_stems = {e["stem"] for e in entries}
+    to_augment = [e for e in entries
+                  if not e["stem"].endswith("_aug1")
+                  and f"{e['stem']}_aug1" not in existing_stems]
+
+    if not to_augment:
+        print("All songs already augmented. Nothing to do.")
+        return
+
+    max_frames = max_seconds * FRAME_RATE
+    print(f"Augmenting songs <{max_seconds}s ({len(to_augment)} candidates, "
+          f"{total_frames} frames, ~{total_frames/75/3600:.1f} hr audio)")
+
+    # Read all entries from mmap, then close it before opening append handle
+    from dataclasses import dataclass
+    @dataclass
+    class _SongData:
+        stem: str
+        codes: np.ndarray
+        rms: float
+        T_frames: int
+
+    mmap = np.memmap(str(bin_path), dtype=dtype, mode="r", shape=(total_frames, n_q))
+    song_data: list[_SongData] = []
+    skipped_long = 0
+    for entry in to_augment:
+        off = entry["offset"]
+        T_frames = entry["T"]
+        if T_frames < 150:
+            continue
+        if T_frames > max_frames:
+            skipped_long += 1
+            continue
+        codes_np = np.array(mmap[off:off + T_frames])
+        song_data.append(_SongData(stem=entry["stem"], codes=codes_np, rms=entry.get("rms", 1.0), T_frames=T_frames))
+    del mmap
+    gc.collect()
+
+    if skipped_long:
+        print(f"  (skipped {skipped_long} songs over {max_seconds}s)")
+
+    new_entries: list[dict] = []
+    total_new_frames = 0
+    offset_frames = total_frames
+
+    f_out = open(bin_path, "ab")
+    try:
+        from tqdm import tqdm
+        pbar = tqdm(total=len(song_data), unit="song", desc="Augmenting", ncols=80)
+        _cache_clear_counter = 0
+        _cache_clear_interval = 900
+        for i, sd in enumerate(song_data):
+            stem = sd.stem
+            codes_np = sd.codes
+            rms = sd.rms
+            T_frames = sd.T_frames
+
+            success = False
+            try:
+                codes_t = torch.from_numpy(codes_np).long().t().unsqueeze(0)
+                del codes_np
+
+                # Decode in chunks to avoid OOM in DAC decoder
+                decode_chunk_frames = CHUNK_SECONDS * FRAME_RATE
+                T_frames_codes = codes_t.shape[-1]
+                wav_chunks = []
+                for dc_off in range(0, T_frames_codes, decode_chunk_frames):
+                    dc_codes = codes_t[:, :, dc_off:dc_off + decode_chunk_frames]
+                    wav_chunk = decode_audio(dc_codes, sample_rate=SAMPLE_RATE, device=device)
+                    wav_chunks.append(wav_chunk)
+                    del dc_codes, wav_chunk
+                del codes_t
+                wav = torch.cat(wav_chunks, dim=-1)
+                del wav_chunks
+
+                wav_aug = augment_wav(wav, sr=SAMPLE_RATE, seed=augment_seed + i)
+                del wav
+
+                chunk_samples = CHUNK_SECONDS * SAMPLE_RATE
+                n_chunks = max(1, (wav_aug.shape[-1] + chunk_samples - 1) // chunk_samples)
+                total_new = 0
+                for ci in range(n_chunks):
+                    lo = ci * chunk_samples
+                    hi = min(lo + chunk_samples, wav_aug.shape[-1])
+                    chunk = wav_aug[..., lo:hi]
+                    codes_chunk = encode_audio(chunk, sample_rate=SAMPLE_RATE, device=device, bandwidth=bandwidth)
+                    codes_np_chunk = codes_chunk[0].t().contiguous().numpy().astype(np.int16)
+                    f_out.write(codes_np_chunk.tobytes())
+                    total_new += codes_np_chunk.shape[0]
+                    del codes_chunk, codes_np_chunk, chunk
+                del wav_aug
+
+                new_stem = f"{stem}_aug1"
+                new_entry = {"stem": new_stem, "offset": offset_frames, "T": total_new, "rms": round(rms, 6)}
+                new_entries.append(new_entry)
+                offset_frames += total_new
+                total_new_frames += total_new
+                success = True
+
+            except Exception as e:
+                pbar.write(f"  error: {stem} — {e}")
+
+            finally:
+                if torch.cuda.is_available():
+                    try:
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                    except:
+                        pass
+                    _cache_clear_counter += 1
+                    # On error, or periodically, evict model to defrag
+                    if not success or _cache_clear_counter >= _cache_clear_interval:
+                        try:
+                            from .encode import clear_model_cache
+                            clear_model_cache()
+                        except:
+                            pass
+                        _cache_clear_counter = 0
+
+            pbar.update(1)
+
+            # Commit after each song so interrupted runs can resume.
+            # Write to .tmp then rename for atomicity (prevents truncation on crash).
+            f_out.flush()
+            all_entries = entries + new_entries
+            index_meta = {
+                "n_q": n_q, "dtype": str(dtype),
+                "frames": total_frames + total_new_frames,
+                "songs": all_entries,
+            }
+            tmp_path = idx_path.with_suffix(".index.tmp.json")
+            with open(tmp_path, "w") as fh:
+                json.dump(index_meta, fh)
+                fh.flush()
+            import os as _os
+            try:
+                _os.replace(str(tmp_path), str(idx_path))
+            except PermissionError:
+                import time as _time
+                _time.sleep(0.1)
+                _os.replace(str(tmp_path), str(idx_path))
+
+    finally:
+        try: pbar.close()
+        except: pass
+        f_out.close()
+        gc.collect()
+
+    print(f"Done. Augmented {len(new_entries)} songs. "
+          f"Cache now has {len(entries) + len(new_entries)} total entries, "
+          f"~{(total_frames + total_new_frames)/75/3600:.1f} hr audio.")
+
+
+# ============================================================================
 #  CLI
 # ============================================================================
 def _cli() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Precompute DAC code cache (full-song)")
+    parser = argparse.ArgumentParser(description="Precompute / augment DAC code cache")
     parser.add_argument("--audio_dir", type=str, default=AUDIO_DIR)
     parser.add_argument("--cache_dir", type=str, default=CACHE_DIR)
     parser.add_argument("--min_rms", type=float, default=MIN_RMS,
@@ -535,10 +732,26 @@ def _cli() -> None:
                         default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--build-artist-map", action="store_true",
                         help="Scan audio_dir and write artist_map.json (no encoding)")
+    parser.add_argument("--augment-cache", action="store_true",
+                        help="Post-hoc augment existing cache entries")
+    parser.add_argument("--augment-seed", type=int, default=42,
+                        help="Base seed for augmentation (incremented per song)")
+    parser.add_argument("--max-augment-seconds", type=int, default=600,
+                        help="Skip songs longer than this (default 600, set lower to save VRAM)")
     args = parser.parse_args()
 
     if args.build_artist_map:
         build_artist_map(audio_dir=args.audio_dir, cache_dir=args.cache_dir)
+        return
+
+    if args.augment_cache:
+        augment_cache(
+            cache_dir=args.cache_dir,
+            bandwidth=args.bandwidth,
+            device=args.device,
+            augment_seed=args.augment_seed,
+            max_seconds=args.max_augment_seconds,
+        )
         return
 
     precompute_cache(

@@ -129,6 +129,7 @@ class TrainConfig:
     curriculum_enabled: bool = True       # Phase 2: dynamically schedule codebook weights
     melody_loss_weight: float = 0.3       # Phase 3: auxiliary melody-head loss weight (0=off)
     lr_floor: float = 0.01
+    n_codebooks: int = 4
     mode: str = "single"
     d_model: int = 768
     n_layers: int = 10
@@ -189,13 +190,21 @@ def get_lr(step: int, config: TrainConfig, peak_lr: float | None = None) -> floa
 def get_curriculum_weights(step: int, max_steps: int, n_q: int = 4) -> tuple:
     """Curriculum learning schedule for codebook weights.
 
-    Phase 1 (0-30%): heavily favor cb0 (melody scaffold)
-    Phase 2 (30-70%): linear transition to balanced
-    Phase 3 (70-100%): nearly balanced (slight cb0 preference)
+    Phase 1 (early): heavily favor cb0 (melody scaffold)
+    Phase 2 (mid): linear transition to balanced
+    Phase 3 (late): modest cb0 preference (structure over detail)
     """
-    if n_q != 4:
-        return (1.0,) * n_q
     progress = step / max(max_steps, 1)
+    if n_q == 2:
+        if progress < 0.075:
+            return (3.0, 0.3)
+        elif progress < 0.3:
+            t = (progress - 0.075) / 0.225
+            return (3.0 - t * 1.8, 0.3 + t * 0.5)
+        else:
+            return (1.2, 0.8)
+    elif n_q != 4:
+        return (1.0,) * n_q
     if progress < 0.075:
         return (2.0, 0.5, 0.25, 0.125)
     elif progress < 0.35:
@@ -245,7 +254,8 @@ def train_step(
 
     # Get hiddens (for melody_head) and logits in one pass
     h = model.body_forward(flat[:, :-1], artist_ids=artist_ids)
-    logits = model.lm_head(h)
+    h_cond = model._add_codebook_cond(h, flat[:, :-1])
+    logits = model.lm_head(h_cond)
     tgt = flat[:, 1:]
     tgt = tgt.masked_fill(tgt == pad_token, pad_token)
 
@@ -471,7 +481,7 @@ def train(config: TrainConfig) -> None:
         import sys as _sys
         torch.serialization.add_safe_globals([TrainConfig])
         setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", TrainConfig)
-        ae_ckpt = torch.load(config.ae_checkpoint, map_location=device, weights_only=False)
+        ae_ckpt = torch.load(config.ae_checkpoint, map_location="cpu", weights_only=False)
         sd = ae_ckpt.get("model", ae_ckpt)
         if any(k.startswith("_orig_mod.") for k in sd):
             sd = {k.replace("_orig_mod.", "", 1): v for k, v in sd.items()}
@@ -496,7 +506,7 @@ def train(config: TrainConfig) -> None:
             p.requires_grad = False
         print(f"loaded AE from {config.ae_checkpoint}")
         print(f"  AE arch: d_model={ae_d_model}, latent_dim={ae_latent_dim}, downsample={ae_downsample_val}, params={ae.num_params()/1e6:.1f}M")
-
+        del ae_ckpt, sd
 
     if config.mode == "diffusion":
         # AE should be loaded first (see "Pre-load AE" block)
@@ -547,9 +557,10 @@ def train(config: TrainConfig) -> None:
                 _all.update(_artists)
             num_artists = len(_all) + 1
         raw_model = AudioLM(ModelConfig(
-            d_model=config.d_model, n_layers=config.n_layers,
-            n_heads=config.n_heads, n_kv_heads=config.n_kv_heads,
-            d_ff=config.d_ff, num_artists=num_artists,
+            n_codebooks=config.n_codebooks, d_model=config.d_model,
+            n_layers=config.n_layers, n_heads=config.n_heads,
+            n_kv_heads=config.n_kv_heads, d_ff=config.d_ff,
+            num_artists=num_artists,
             use_melody_head=(config.melody_loss_weight > 0),
         )).to(device)
 
@@ -577,11 +588,21 @@ def train(config: TrainConfig) -> None:
         n_cb = raw_model.n_codebooks
     else:
         n_cb = raw_model.config.n_codebooks
+
+    if len(config.codebook_weights) != n_cb:
+        print(f"codebook_weights has {len(config.codebook_weights)} values but model has {n_cb} codebooks; "
+              f"auto-truncating/padding to {n_cb}")
+        cw = list(config.codebook_weights)
+        if len(cw) > n_cb:
+            cw = cw[:n_cb]
+        else:
+            cw += [1.0] * (n_cb - len(cw))
+        config.codebook_weights = tuple(cw)
     if config.resume:
         import sys as _sys
         torch.serialization.add_safe_globals([TrainConfig])
         setattr(_sys.modules.get("__main__", _sys.modules["builtins"]), "TrainConfig", TrainConfig)
-        ckpt = torch.load(config.resume, map_location=device, weights_only=False)
+        ckpt = torch.load(config.resume, map_location="cpu", weights_only=False)
         if config.mode == "diffusion":
             sd = ckpt["dit"]
             if any(k.startswith("_orig_mod.") for k in sd):
@@ -624,11 +645,12 @@ def train(config: TrainConfig) -> None:
     train_ds_kwargs = dict(
         subset="train", val_size=config.val_size,
         max_items=getattr(config, "subset_n", 0),
+        n_codebooks=config.n_codebooks,
     )
     if config.target_length is not None:
         train_ds_kwargs["target_lengths"] = (config.target_length,)
     train_ds = AudioCodeDataset(CACHE_DIR, **train_ds_kwargs)
-    val_ds = AudioCodeDataset(CACHE_DIR, subset="val", val_size=config.val_size)
+    val_ds = AudioCodeDataset(CACHE_DIR, subset="val", val_size=config.val_size, n_codebooks=config.n_codebooks)
     # num_workers>0 is now safe: the dataset no longer holds any GPU/CUDA
     # state — every __getitem__ returns a CPU long tensor read lazily from
     # disk (either a per-clip .pt or a memory-mapped slice of cache.bin),
@@ -684,9 +706,10 @@ def train(config: TrainConfig) -> None:
             ema_model = CoarseToFineAudioLM(coarse_config=coarse_cfg, fine_config=fine_cfg).to(device)
         else:
             ema_model = AudioLM(ModelConfig(
-                d_model=config.d_model, n_layers=config.n_layers,
-                n_heads=config.n_heads, n_kv_heads=config.n_kv_heads,
-                d_ff=config.d_ff, num_artists=num_artists,
+                n_codebooks=config.n_codebooks, d_model=config.d_model,
+                n_layers=config.n_layers, n_heads=config.n_heads,
+                n_kv_heads=config.n_kv_heads, d_ff=config.d_ff,
+                num_artists=num_artists,
                 use_melody_head=(config.melody_loss_weight > 0),
             )).to(device)
         if config.resume and "ema_model" in ckpt:
@@ -700,6 +723,10 @@ def train(config: TrainConfig) -> None:
             ema_model.load_state_dict(raw_model.state_dict())
         ema_model.eval()
         print("EMA enabled (mode={})".format(config.mode))
+
+    if config.resume:
+        del ckpt
+        torch.cuda.empty_cache()
 
     Path(config.out_dir).mkdir(parents=True, exist_ok=True)
     (Path(config.out_dir) / "samples").mkdir(parents=True, exist_ok=True)
@@ -995,6 +1022,7 @@ def train(config: TrainConfig) -> None:
             if config.eval_generate and config.mode not in ("ae", "diffusion"):
                 try:
                     wav = generate_audio(eval_model, seconds=config.eval_seconds,
+                                         n_q=eval_model.config.n_codebooks,
                                          device=device, use_cache=True)
                     sample_path = Path(config.out_dir) / "samples" / f"step{step}.wav"
                     save_audio(wav, str(sample_path), sample_rate=SAMPLE_RATE)
@@ -1086,6 +1114,8 @@ def _cli() -> None:
     parser.add_argument("--grad_accum", type=int, default=4)
     parser.add_argument("--max_steps", type=int, default=50000)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--n_codebooks", type=int, default=4,
+                        help="Number of codebooks for the LM (default 4; pass 2 to train with 2)")
     parser.add_argument("--out_dir", type=str, default="checkpoints")
     parser.add_argument("--resume", type=str, default=None,
                         help="Resume from a checkpoint file")
@@ -1193,6 +1223,7 @@ def _cli() -> None:
         mode=args.mode,
         d_model=args.d_model,
         n_layers=args.n_layers,
+        n_codebooks=args.n_codebooks,
         n_heads=args.n_heads,
         n_kv_heads=args.n_kv_heads,
         d_ff=args.d_ff,

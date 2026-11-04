@@ -33,6 +33,7 @@ class ModelConfig:
     tie_weights: bool = False
     num_artists: int = 1
     use_melody_head: bool = True
+    use_code_cond: bool = True
 
     @staticmethod
     def small() -> "ModelConfig":
@@ -135,6 +136,9 @@ def infer_model_config_from_sd(sd: dict) -> dict:
     # num_artists from artist_emb
     if "artist_emb.weight" in sd:
         kwargs["num_artists"] = sd["artist_emb.weight"].shape[0]
+    # use_code_cond from code_cond_emb presence
+    if "code_cond_emb.0.weight" not in sd:
+        kwargs["use_code_cond"] = False
     return kwargs
 
 
@@ -321,6 +325,11 @@ class AudioLM(nn.Module):
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
         if config.tie_weights:
             self.lm_head.weight = self.token_emb.weight
+        if config.n_codebooks > 1 and config.use_code_cond:
+            self.code_cond_emb = nn.ModuleList([
+                nn.Embedding(config.vocab_size, config.d_model)
+                for _ in range(config.n_codebooks - 1)
+            ])
         if config.use_melody_head:
             self.melody_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
@@ -389,6 +398,34 @@ class AudioLM(nn.Module):
         h = self.body_forward(tokens, artist_ids=artist_ids)
         logits = self.lm_head(h)
         return logits
+
+    def _add_codebook_cond(self, h: torch.Tensor,
+                            input_tokens: torch.Tensor) -> torch.Tensor:
+        """Add per-codebook conditioning to hidden states before lm_head.
+
+        For each position p in ``h`` (predicting flat position p+1, slot s):
+        if s > 0, sum ``code_cond_emb[j](input_tokens[:, p-j])``
+        for j = 0..s-1, divided by sqrt(s).
+
+        Args:
+            h: [B, T, d_model] — hidden states from body_forward.
+            input_tokens: [B, T] — the tokens fed to body_forward (flat[:, :-1]).
+
+        Returns:
+            Conditioned h (clone, not in-place).
+        """
+        B, T, D = h.shape
+        n_q = self.n_codebooks
+        if n_q <= 1 or not getattr(self, 'code_cond_emb', None):
+            return h
+        h_out = h.clone()
+        slot_ids = (1 + torch.arange(T, device=h.device)) % n_q
+        for k in range(1, n_q):
+            src = input_tokens[:, :T - (k - 1)]
+            emb = self.code_cond_emb[k - 1](src)
+            mask = (slot_ids[k - 1:] >= k).float().view(-1, 1)
+            h_out[:, k - 1:] = h_out[:, k - 1:] + emb * mask / (k ** 0.5)
+        return h_out
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())

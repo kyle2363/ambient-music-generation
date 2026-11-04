@@ -57,6 +57,20 @@ def load_audio(
 # ============================================================================
 _MODEL_CACHE: dict[str, "DAC"] = {}
 
+def clear_model_cache() -> None:
+    """Delete cached DAC model to free GPU memory."""
+    global _MODEL_CACHE
+    for key, model in list(_MODEL_CACHE.items()):
+        if hasattr(model, 'parameters'):
+            model.cpu()
+        del model
+    _MODEL_CACHE.clear()
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
 def _get_model(device: torch.device | str = "cpu") -> "torch.nn.Module":
     from dac.model import DAC
 

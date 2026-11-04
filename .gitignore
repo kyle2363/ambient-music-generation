@@ -1,38 +1,61 @@
-# Python
+# Python environments and caches
+.venv/
+venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
-.venv/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Project data (your music collection — don't commit)
-data/
+# Local settings and secrets
+.vscode/
+.idea/
+.env
+.env.*
+!.env.example
+
+# Audio collections and encoded data (keep utility source)
+/data/
+/instrumentals/
+/train_data/*
+!/train_data/*.py
+/train_data_over_2h/
 *.wav
 *.mp3
 *.flac
 *.ogg
+*.aac
+*.opus
+*.m4a
+*.aiff
+*.aif
+*.wma
 *.dac
 *.ecdc
 
-# keep the sample placeholder dir tracked but not its contents
-!data/.gitkeep
-
-# Checkpoints & training artifacts
-checkpoints/
-checkpoints_*/
+# Model weights and training outputs
+/checkpoints*/
+/runs/
+/test_output/
+/recon_out/
+/outputs/
+/work/
 *.pt
-ar
-
-# Profiling / throwaway scripts
-bench/
-
-# logs
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
 *.log
-pip_torch*.log
+events.out.tfevents.*
 
-# Additional audio formats
-*.aac
-*.opus
+# Profiling output; benchmark source belongs in Git
+/bench/trace*.json
+*.prof
 
-# IDE
-.vscode/
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store

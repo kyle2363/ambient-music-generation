@@ -1,10 +1,10 @@
 import matplotlib.pyplot as plt
 import pandas as pd
 
-USE_LOG_LOG = False  # set to False for linear axes
+USE_LOG_LOG = True  # set to False for linear axes
 
-train = pd.read_csv("checkpoints_half/training_log.csv")
-cb = pd.read_csv("checkpoints_half/per_codebook_log.csv")
+train = pd.read_csv("checkpoints_cb2_half/training_log.csv")
+cb = pd.read_csv("checkpoints_cb2_half/per_codebook_log.csv")
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
