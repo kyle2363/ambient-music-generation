@@ -126,12 +126,18 @@ def export_samples(model, store, config, step, device):
 
 
 def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
-          max_wall_seconds=None, finalize=True):
+          max_wall_seconds=None, finalize=True, extend_steps=None):
     """No background training. stop_after/deadline bound smoke and resume checks."""
     if stop_after is not None and stop_after < 1:
         raise ValueError('stop_after must be positive')
     if max_wall_seconds is not None and max_wall_seconds <= 0:
         raise ValueError('max_wall_seconds must be positive')
+    if extend_steps is not None:
+        if not resume or extend_steps <= 0:
+            raise ValueError("--extend-steps requires --resume and a positive update count")
+        from .checkpoint import read_checkpoint
+        previous = read_checkpoint(resume)
+        config = replace(config, max_steps=previous["step"]+extend_steps)
     device = torch.device(device)
     if device.type == 'cuda' and not torch.cuda.is_available():
         raise ValueError('CUDA is unavailable')
@@ -156,6 +162,9 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
         for key in ('sample_every', 'sample_count', 'prompt_sample_count'):
             saved_config.pop(key, None)
             requested.pop(key, None)
+        if extend_steps is not None:
+            saved_config.pop('max_steps', None)
+            requested.pop('max_steps', None)
         if saved_config != requested:
             raise ValueError('Resume requires the original training configuration (out_dir may change)')
         if checkpoint.get('optimizer') is None:
@@ -294,12 +303,13 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--resume')
+    parser.add_argument('--extend-steps', type=int, help='Explicitly extend a resumed run by N updates; cosine schedule uses the new total')
     parser.add_argument('--stop-after', type=int, help='Bound this invocation to N additional optimizer updates')
     parser.add_argument('--max-wall-seconds', type=float, help='Stop at an optimizer boundary after this wall-time budget')
     parser.add_argument('--no-finalize', action='store_true', help='Skip full-validation candidate selection in bounded checks')
     args = parser.parse_args()
     result = train(TrainConfig.load(args.config), device=args.device, resume=args.resume,
-                   stop_after=args.stop_after, max_wall_seconds=args.max_wall_seconds, finalize=not args.no_finalize)
+                   stop_after=args.stop_after, max_wall_seconds=args.max_wall_seconds, finalize=not args.no_finalize, extend_steps=args.extend_steps)
     print(json.dumps(result, indent=2))
 
 

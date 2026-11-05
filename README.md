@@ -150,3 +150,5 @@ continuations. It exports matched references, real-history argmax predictions,
 greedy continuations, normal sampling, and cooler sampling with one through four
 DAC codebooks. Partial-codebook decoding is diagnostic and naturally lowers
 fidelity. The runtime's default remains all four codebooks.
+
+To extend the completed 2,000-update pilot explicitly, use configs/ar_pilot_long.json with --resume runs/ar_pilot/last.pt --extend-steps 8000. This preserves optimizer/sampling state, uses a new 10,000-update cosine horizon, and writes runs/ar_pilot_long. For subsequent interruption recovery use that config and runs/ar_pilot_long/last.pt without --extend-steps. The extension raises LR from the old floor according to the new horizon; it is a deliberate schedule change, not an exact continuation of the old decay.

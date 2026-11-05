@@ -105,3 +105,12 @@ def test_full_validation_final_selection(tiny_config, manifest_path, tmp_path):
     assert not selection['test_evaluated']
     assert selection['listening_review_required']
     assert selection['selected']['full_validation']['windows'] == 3
+
+
+def test_explicit_extension(tiny_config, manifest_path, tmp_path):
+    cfg = make_config(tiny_config, manifest_path, tmp_path/'extension')
+    first = train(cfg, stop_after=2, finalize=False)
+    result = train(cfg, resume=first['checkpoint'], extend_steps=4, finalize=False)
+    assert result['step'] == 6 and result['microstep'] == 12
+    saved = read_checkpoint(result['checkpoint'])
+    assert saved['train_config']['max_steps'] == 6
