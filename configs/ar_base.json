@@ -1,5 +1,13 @@
 {
-  "model": {"d_model": 512, "n_layers": 12, "n_heads": 8, "n_kv_heads": 4, "ff_hidden": 1536, "dropout": 0.05, "max_seq_len": 2304},
+  "model": {
+    "d_model": 512,
+    "n_layers": 12,
+    "n_heads": 8,
+    "n_kv_heads": 4,
+    "ff_hidden": 1536,
+    "dropout": 0.05,
+    "max_seq_len": 2304
+  },
   "manifest": "data/ar_manifest.json",
   "out_dir": "runs/ar_base",
   "seconds": 20,
@@ -10,7 +18,7 @@
   "eval_every": 500,
   "save_every": 500,
   "sample_every": 500,
-  "sample_count": 4,
-  "prompt_sample_count": 4,
+  "sample_count": 1,
+  "prompt_sample_count": 1,
   "prompt_seconds": 5
 }

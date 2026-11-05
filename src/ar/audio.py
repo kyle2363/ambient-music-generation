@@ -54,12 +54,14 @@ class Codec:
         return codes.transpose(1, 2).long()
 
     @torch.inference_mode()
-    def decode(self, codes, *, samples=None):
+    def decode(self, codes, *, samples=None, n_codebooks=4):
         if codes.ndim != 3 or codes.shape[0] != 1 or codes.shape[-1] != 4 or codes.dtype != torch.long:
             raise ValueError('Decode requires int64 codes [1, frames, 4]')
         if bool(((codes < 0) | (codes >= 1024)).any()):
             raise ValueError('Out-of-range code cannot be sent to DAC')
-        z, _, _ = self.model.quantizer.from_codes(codes.transpose(1, 2).to(self.device))
+        if not isinstance(n_codebooks, int) or not 1 <= n_codebooks <= 4:
+            raise ValueError('n_codebooks must be between one and four')
+        z, _, _ = self.model.quantizer.from_codes(codes[..., :n_codebooks].transpose(1, 2).to(self.device))
         target = codes.size(1)*320 if samples is None else samples
         if not isinstance(target, int) or not 0 < target <= codes.size(1)*320:
             raise ValueError('Requested samples must fit the encoded frame duration')

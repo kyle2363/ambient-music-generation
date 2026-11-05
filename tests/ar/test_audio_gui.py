@@ -59,6 +59,14 @@ def test_dac_odd_stride_duration_padding(frames):
     wav = codec.decode(codes, samples=frames*320)
     assert wav.numel() == frames*320
     assert (wav == 1).all()  # Not zero padding at the audio boundary.
+    for count in (1, 2, 3, 4):
+        def from_codes(x):
+            assert x.size(1) == count
+            return torch.ones(1, 1, x.size(-1)), None, None
+        codec.model.quantizer.from_codes = from_codes
+        assert codec.decode(codes, n_codebooks=count).numel() == frames*320
+    with pytest.raises(ValueError, match='n_codebooks'):
+        codec.decode(codes, n_codebooks=0)
 
 
 def test_gui_construction_uses_ar_only(monkeypatch):

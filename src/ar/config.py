@@ -52,8 +52,8 @@ class TrainConfig:
     save_every: int = 500
     eval_windows: int = 64
     sample_every: int = 500
-    sample_count: int = 4
-    prompt_sample_count: int = 4
+    sample_count: int = 1
+    prompt_sample_count: int = 1
     prompt_seconds: float = 5.0
     # Bounded memorization only. Empty means normal deterministic song sampling.
     fixed_train_groups: int = 0

@@ -78,7 +78,7 @@ def test_real_trainer_resume_matches_uninterrupted(tiny_config, manifest_path, t
     split = replace(cfg, out_dir=str(tmp_path/'split'))
     first = train(split, stop_after=2, finalize=False)
     assert not first['completed'] and first['step'] == 2
-    final = train(split, resume=first['checkpoint'], finalize=False)
+    final = train(replace(split, sample_count=1), resume=first['checkpoint'], finalize=False)
     assert final['completed'] and final['microstep'] == 8
     a, b = read_checkpoint(Path(cfg.out_dir)/'last.pt'), read_checkpoint(final['checkpoint'])
     for name in a['model']:

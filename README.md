@@ -123,3 +123,30 @@ Still required: codec listening review, eight-clip memorization, coordinated pil
 and main training, musical assessment, and frozen-checkpoint test evaluation.
 Artist conditioning is a separately gated follow-on. No pilot or main run is
 automatically launched by testing or completing implementation.
+
+## Lightweight monitoring and explicit listening exports
+
+Routine pilot/main monitoring now exports one unconditional example and one
+continuation, rather than twenty examples. Export duration is printed separately
+and logged as audio_export. Saved checkpoints/configs from earlier runs are not
+modified. Resume permits changing sample_every/sample_count/prompt_sample_count;
+optimizer, data, and schedule settings must still match. Full validation candidate
+selection at completion remains separate; --no-finalize skips it for short checks.
+
+For a larger listening batch, run explicitly (this is inference, not training):
+
+```powershell
+.\.venv-ar\Scripts\python.exe -m src.ar.export_samples --checkpoint runs/ar_pilot/best.pt --out-dir runs/listening --count 4 --device cuda
+```
+
+For matched-reference codebook/sampling diagnostics:
+
+```powershell
+.\.venv-ar\Scripts\python.exe -m bench.ar_pilot_diagnose --device cuda --out outputs/pilot_diagnosis
+```
+
+The diagnostic uses two held-out excerpts, two-second real prompts and two-second
+continuations. It exports matched references, real-history argmax predictions,
+greedy continuations, normal sampling, and cooler sampling with one through four
+DAC codebooks. Partial-codebook decoding is diagnostic and naturally lowers
+fidelity. The runtime's default remains all four codebooks.

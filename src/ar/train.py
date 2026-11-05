@@ -152,6 +152,10 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
         saved_config, requested = checkpoint['train_config'].copy(), config.to_dict()
         saved_config.pop('out_dir', None)
         requested.pop('out_dir', None)
+        # Audio monitoring does not change weights, the data schedule, or loss.
+        for key in ('sample_every', 'sample_count', 'prompt_sample_count'):
+            saved_config.pop(key, None)
+            requested.pop(key, None)
         if saved_config != requested:
             raise ValueError('Resume requires the original training configuration (out_dir may change)')
         if checkpoint.get('optimizer') is None:
@@ -249,7 +253,13 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
                 save(out/f'step_{step:06d}.pt')
                 save(out/'last.pt')
             if config.sample_every and step % config.sample_every == 0 and (config.sample_count or config.prompt_sample_count):
+                sample_started = time.perf_counter()
                 export_samples(model, store, config, step, str(device))
+                sample_seconds = time.perf_counter()-sample_started
+                print(f'Audio export: {config.sample_count+config.prompt_sample_count} samples in {sample_seconds:.1f}s', flush=True)
+                append_metrics(out/'metrics.jsonl', kind='audio_export', run_id=run_id, step=step,
+                               elapsed=time.perf_counter()-started,
+                               source={'seconds': sample_seconds, 'count': config.sample_count+config.prompt_sample_count})
         save(out/'last.pt')
     except KeyboardInterrupt:
         # Only complete optimizer boundaries are resumable. Keep last.pt untouched.
