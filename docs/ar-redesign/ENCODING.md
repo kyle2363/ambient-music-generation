@@ -11,10 +11,21 @@ availability first (GPU ~3 GB, several CPU decode threads).
 
 Stop with **Ctrl+C**; rerun the **same command** to resume. Each finished
 recording is written atomically (`songs/<stem>.npy` + hash record) and is never
-re-encoded. Sources, settings, codec weights and device are fingerprinted in
-`job.json`; a changed setup refuses to resume into the same directory. Only one
+re-encoded. Encoder settings, codec weights, device and the base inventory must
+match `job.json`, or the job refuses to resume into that directory. Only one
 writer may use an output directory. `manifest.json` (the trainer input) appears
 only after every recording is done.
+
+## Adding songs
+
+Add files to `train_data` at any time and rerun the same command, during an
+unfinished encode or after a finished one. The job prints how many sources were
+added/removed, encodes only the new ones, reuses every finished recording, and
+reassembles `cache.bin`/`manifest.json`. Existing families never change split
+(see below). A file that was moved or renamed gets a new stem and is encoded again;
+its old output is ignored. Reassembly changes the dataset fingerprint, so a
+training run on the earlier manifest cannot silently resume on the new one; start
+a new run (or use a new `out_dir`). Do not reassemble while a trainer reads the cache.
 
 `--plan-only` prints recordings, title families and split counts without encoding.
 `--limit N --out-dir <new dir>` encodes a bounded subset that keeps all three
@@ -31,13 +42,11 @@ checkpoints were trained on.
 Audio files under `--audio-dir` (default `train_data`, `""` disables) that the v1
 inventory lacks are added too. Their stem is `n` + 15 hex digits of the SHA-256
 of the path relative to the audio directory; they have no artist labels and are
-tagged `origin: audio_dir` in `job.json`. Adding or moving files later changes
-the plan fingerprint, so an unfinished job refuses to resume; use a new
-`--out-dir` (finished per-recording outputs cannot be carried over).
+tagged `origin: audio_dir` in `job.json`.
 
-As of 2026-11-07: 2,872 inventory recordings plus 551 new files (~28 h; minecraft,
-blu velvet, cxlt, dear gravity, new_random, melowmark, owsey, ...) = 3,423
-recordings in about 2,850 title families (3,059 train / 182 val / 182 test).
+As of 2026-11-08: 2,872 inventory recordings plus 593 new files (minecraft, blu
+velvet, cxlt, dear gravity, new_random, melowmark, owsey, ...) = 3,465 recordings
+(3,102 train / 172 val / 191 test).
 
 A source that fails to decode, or is under 2 s after trimming, gets
 `songs/<stem>.skip.json` with the error and is left out; `complete.json` lists
@@ -72,8 +81,11 @@ the file name lower-cased with the bitrate tag, the `Artist - ` prefix and any
 variant annotation removed (slowed, reverb, sped up, speed, pitched, nightcore,
 loop, hour, extended, version, edit, remix, remaster, reprise, 8d, bass boosted;
 bracketed or trailing). Recordings with equal keys, and exact duplicates from the
-inventory, are unioned. Families are ordered by `sha256(seed:root)` (seed 42) and
-filled by count. Unrelated songs that share a generic title ("memories") end up in
+inventory, are unioned. A family's label is its smallest key; the first 32 bits
+of `sha256("42:" + label)` mod 1000 pick train (<900), val (<950) or test. The
+split therefore depends only on the family's own title, so adding recordings never
+moves an existing family, and a new upload of a known song joins that song's
+split. Ratios are 90/5/5 in expectation, not exactly. Unrelated songs that share a generic title ("memories") end up in
 one family; that only keeps them in the same split.
 
 Consequences: all versions of a song are in one split (v1 had e.g. a slowed

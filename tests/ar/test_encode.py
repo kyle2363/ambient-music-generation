@@ -164,7 +164,7 @@ def test_encode_corpus_skips_bad_sources_and_reconciles_duplicates(tmp_path, mon
         stem = Path(path).stem
         if stem == 'bad':
             raise ValueError('Recording too short after trimming')
-        return torch.full((1, 3*SAMPLE_RATE), amplitude[stem]), {'samples': 3*SAMPLE_RATE, 'capped': False,
+        return torch.full((1, 3*SAMPLE_RATE), amplitude[stem]), {'path': str(path), 'samples': 3*SAMPLE_RATE, 'capped': False,
                                                                   'loudness': {'gain_db': 0.}}
     monkeypatch.setattr(encode, 'make_plan', lambda *a, **k: plan)
     monkeypatch.setattr(encode, 'default_codec_weights', lambda *_: weights)
@@ -183,3 +183,53 @@ def test_encode_corpus_skips_bad_sources_and_reconciles_duplicates(tmp_path, mon
     del store                                                            # release the cache memmap (Windows)
     import gc; gc.collect()
     assert encode.encode_corpus('unused', out, workers=1)['recordings'] == 6   # rerun: nothing re-encoded
+
+
+def test_adding_sources_never_moves_existing_families():
+    names = [f'artist{i} - song {i} (128kbit_AAC).aac' for i in range(200)]
+    before = assign_family_splits(sources(names))
+    more = names + [f'someone - new song {i}.mp3' for i in range(150)] + ['song 3 (slowed + reverb).opus']
+    after = assign_family_splits(sources(more))
+    assert all(after[stem] == split for stem, split in before.items())
+    assert after['s350'] == after['s003']                                    # new variant joins its family
+    shares = {k: list(after.values()).count(k)/len(after) for k in ('train', 'val', 'test')}
+    assert .8 < shares['train'] < .97 and shares['val'] > .01 and shares['test'] > .01
+
+
+def test_resume_reuses_finished_recordings_after_sources_are_added(tmp_path, monkeypatch, capsys):
+    from src.ar.data import fingerprint
+    weights = tmp_path/'weights.safetensors'
+    weights.write_bytes(b'fake')
+    codec = {**encode.codec_geometry(4, encode.ENCODEC), 'weights_sha256': encode.file_hash(weights),
+             'encoder_settings': encode.SETTINGS}
+    def plan_for(stems):
+        srcs = []
+        for i, stem in enumerate(stems):
+            path = tmp_path/f'{stem}.wav'
+            path.write_bytes(stem.encode())
+            srcs.append({'stem': stem, 'source_id': stem, 'path': str(path), 'artists': [], 'origin': 'inventory',
+                         'split': ['train', 'train', 'val', 'test'][i % 4]})
+        plan = {'format_version': 2, 'codec': codec, 'base_manifest_fingerprint': 'b', 'sources': srcs}
+        return {**plan, 'fingerprint': fingerprint(plan)}
+    calls = []
+    def fake_preprocess(path):
+        calls.append(Path(path).stem)
+        return torch.full((1, SAMPLE_RATE), .01*len(calls)), {'path': str(path), 'samples': SAMPLE_RATE,
+                                                              'capped': False, 'loudness': {'gain_db': 0.}}
+    current = {'plan': plan_for(['a', 'b', 'c', 'd'])}
+    monkeypatch.setattr(encode, 'make_plan', lambda *a, **k: current['plan'])
+    monkeypatch.setattr(encode, 'default_codec_weights', lambda *_: weights)
+    monkeypatch.setattr(encode, 'EncodecCodec', FakeCodec)
+    monkeypatch.setattr(encode, 'preprocess', fake_preprocess)
+    out = tmp_path/'corpus'
+    assert encode.encode_corpus('unused', out, workers=1)['recordings'] == 4
+    calls.clear()
+    current['plan'] = plan_for(['a', 'b', 'c', 'd', 'e', 'f'])
+    import gc; gc.collect()
+    result = encode.encode_corpus('unused', out, workers=1)
+    assert sorted(calls) == ['e', 'f'] and result['recordings'] == 6
+    assert '2 added, 0 removed' in capsys.readouterr().out
+    other = dict(current['plan'], codec={**codec, 'weights_sha256': 'different'})
+    current['plan'] = {**other, 'fingerprint': fingerprint({k: v for k, v in other.items() if k != 'fingerprint'})}
+    with pytest.raises(ValueError, match='Encoder settings'):
+        encode.encode_corpus('unused', out, workers=1)

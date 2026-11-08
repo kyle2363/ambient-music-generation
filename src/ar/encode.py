@@ -61,7 +61,7 @@ SETTINGS = {'mono': 'channel_mean', 'sample_rate': SAMPLE_RATE,
                               'true_peak_dbtp': TRUE_PEAK_DBTP, 'true_peak_oversample': 4,
                               'max_gain_db': MAX_GAIN_DB, 'limiter': None},
             'chunk_seconds': CHUNK_SECONDS, 'bandwidth_kbps': 2.2, 'precision': 'float32_no_tf32',
-            'splits': {'unit': 'title_family_v1', 'ratios': [.9, .05, .05], 'seed': SPLIT_SEED},
+            'splits': {'unit': 'title_family_hash_v2', 'ratios': [.9, .05, .05], 'seed': SPLIT_SEED},
             'augmentation': None}
 
 # Upload-variant markers removed when deriving a song family from a file name.
@@ -87,8 +87,11 @@ def family_key(path):
 
 
 def assign_family_splits(sources, linked_stems=(), seed=SPLIT_SEED):
-    """stem -> split. Families (unioned with every `linked_stems` group, e.g. exact
-    duplicates) are ordered by a seeded hash and filled 90/5/5 by family count."""
+    """stem -> split. Families (equal family keys, unioned with every `linked_stems`
+    group, e.g. exact duplicates) are labelled by their smallest family key; the
+    seeded hash of that label alone picks train/val/test at 90/5/5. Adding sources
+    therefore never moves an existing family: a new upload of a known song joins
+    its family's split, and a new song's split depends only on its own title."""
     parent = {s['stem']: s['stem'] for s in sources}
     def find(x):
         while parent[x] != x:
@@ -99,9 +102,9 @@ def assign_family_splits(sources, linked_stems=(), seed=SPLIT_SEED):
         a, b = find(a), find(b)
         if a != b:
             parent[max(a, b)] = min(a, b)
-    first = {}
+    first, keys = {}, {}
     for s in sources:
-        key = family_key(s['path'])
+        key = keys[s['stem']] = family_key(s['path'])
         if key in first:
             union(s['stem'], first[key])
         first.setdefault(key, s['stem'])
@@ -109,14 +112,17 @@ def assign_family_splits(sources, linked_stems=(), seed=SPLIT_SEED):
         stems = [x for x in stems if x in parent]
         for other in stems[1:]:
             union(stems[0], other)
-    families = sorted({find(s['stem']) for s in sources},
-                      key=lambda root: hashlib.sha256(f'{seed}:{root}'.encode()).hexdigest())
-    n_train, n_val = math.floor(len(families)*.9), math.floor(len(families)*.05)
-    if min(n_train, n_val, len(families)-n_train-n_val) <= 0:
-        raise ValueError('At least 20 song families are required for the 90/5/5 split')
-    split_of = {root: 'train' if i < n_train else 'val' if i < n_train+n_val else 'test'
-                for i, root in enumerate(families)}
-    return {s['stem']: split_of[find(s['stem'])] for s in sources}
+    label = {}
+    for stem, key in keys.items():
+        root = find(stem)
+        label[root] = min(label.get(root, key), key)
+    def split(text):
+        bucket = int(hashlib.sha256(f'{seed}:{text}'.encode('utf-8')).hexdigest()[:8], 16) % 1000
+        return 'train' if bucket < 900 else 'val' if bucket < 950 else 'test'
+    result = {stem: split(label[find(stem)]) for stem in keys}
+    if len(label) < 20 or set(result.values()) != {'train', 'val', 'test'}:
+        raise ValueError('At least 20 song families covering train, val and test are required')
+    return result
 
 
 def true_peak(waveform, oversample=4, block_seconds=60):
@@ -296,16 +302,23 @@ def atomic_npy(path, values):
     atomic_replace(temporary, path)
 
 
-def skip_record(out, stem):
+def skip_record(out, stem, source_path=None):
     path = out/'songs'/f'{stem}.skip.json'
-    return read_json(path) if path.exists() else None
+    if not path.exists():
+        return None
+    record = read_json(path)
+    return record if source_path is None or path_key(record['path']) == path_key(source_path) else None
 
 
-def done_record(out, stem):
+def done_record(out, stem, source_path=None):
+    """Finished output for stem, or None. An output made from a different source
+    path (stale after files were moved/renamed) is treated as not done."""
     record_path, array_path = out/'songs'/f'{stem}.json', out/'songs'/f'{stem}.npy'
     if not record_path.exists() or not array_path.exists():
         return None
     record = read_json(record_path)
+    if source_path is not None and path_key(record['provenance']['path']) != path_key(source_path):
+        return None
     if file_hash(array_path) != record['sha256']:
         raise ValueError(f'Encoded recording changed on disk: {array_path}')
     return record
@@ -329,6 +342,14 @@ def encode_waveform(codec, waveform, batch_chunks=8):
     return codes.numpy().astype(np.int16)
 
 
+def encoding_identity(plan):
+    """Everything that determines a recording's codes. Sources and split settings
+    are excluded: they only matter at assembly, so they may change between runs."""
+    settings = {k: v for k, v in plan['codec'].get('encoder_settings', {}).items() if k != 'splits'}
+    return {'codec': {**plan['codec'], 'encoder_settings': settings},
+            'base_manifest_fingerprint': plan.get('base_manifest_fingerprint')}
+
+
 def reconcile_duplicate_splits(payload_hashes, splits):
     """Exact-code duplicates must share a split (the manifest groups them). A
     duplicate pair whose families were drawn into different splits joins the split of
@@ -350,10 +371,10 @@ def assemble(out, plan, weights):
     songs, artist_map, splits, hashes, skipped, offset = [], {}, {}, {}, [], 0
     with (out/'cache.bin.tmp').open('wb') as handle:
         for source in plan['sources']:
-            record = done_record(out, source['stem'])
+            record = done_record(out, source['stem'], source['path'])
             if record is None:
                 skipped.append({'stem': source['stem'], 'path': source['path'],
-                                'error': skip_record(out, source['stem'])['error']})
+                                'error': skip_record(out, source['stem'], source['path'])['error']})
                 continue
             values = np.load(out/'songs'/f'{source["stem"]}.npy', allow_pickle=False)
             handle.write(values.tobytes())
@@ -389,12 +410,21 @@ def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4
     with writer_lock(out), encoder_precision():
         job = out/'job.json'
         if job.exists():
-            if read_json(job)['fingerprint'] != plan['fingerprint']:
-                raise ValueError('Sources, settings or device changed since this job started; use a new --out-dir')
+            previous = read_json(job)
+            if encoding_identity(previous) != encoding_identity(plan):
+                raise ValueError('Encoder settings, codec weights, device or inventory changed since this job '
+                                 'started; use a new --out-dir')
+            if previous['fingerprint'] != plan['fingerprint']:
+                before = {s['stem'] for s in previous['sources']}
+                after = {s['stem'] for s in plan['sources']}
+                print(f'Source list changed: {len(after-before)} added, {len(before-after)} removed; '
+                      f'finished recordings are reused', flush=True)
+                atomic_json(job, plan)
         else:
             atomic_json(job, plan)
         (out/'songs').mkdir(exist_ok=True)
-        todo = [s for s in plan['sources'] if done_record(out, s['stem']) is None and skip_record(out, s['stem']) is None]
+        todo = [s for s in plan['sources']
+                if done_record(out, s['stem'], s['path']) is None and skip_record(out, s['stem'], s['path']) is None]
         print(f'{len(plan["sources"])-len(todo)}/{len(plan["sources"])} recordings already encoded or skipped; '
               f'{len(todo)} to go', flush=True)
         codec = EncodecCodec(plan['codec'], device=device, weights=weights) if todo else None

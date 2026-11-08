@@ -50,7 +50,9 @@
   song families (title with artist/bitrate/variant annotations removed, unioned
   with exact duplicates; unknown exact duplicates are reconciled at assembly).
   Inventory = data/encodec_corpus plus files in train_data it lacks; unreadable
-  sources are skipped and reported, never silently dropped. Never write into
+  sources are skipped and reported, never silently dropped. Splits are a per-family
+  title hash, so adding files never moves existing families; rerunning encode
+  after adding files reuses finished recordings and reassembles the manifest. Never write into
   data/encodec_corpus (v1, the inventory and the first run's data). Augmentation, if added, writes a separate
   cache; variants share source identity and split and never augment validation/test.
 - Validation windows stay fixed. Test data is not used by training or selection.
