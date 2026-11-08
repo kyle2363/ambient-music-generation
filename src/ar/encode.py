@@ -170,7 +170,7 @@ def load_mono(path):
         loader = 'soundfile'
     except (RuntimeError, ValueError, sf.LibsndfileError):
         out = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 'wav', '-acodec', 'pcm_f32le', 'pipe:1'],
-                             capture_output=True, check=True, timeout=600).stdout
+                             capture_output=True, check=True, timeout=3600).stdout
         values, sr = sf.read(io.BytesIO(out), dtype='float32', always_2d=True)
         loader = 'ffmpeg_pcm_f32le'
     waveform = torch.from_numpy(values.T.copy()).float().mean(0, keepdim=True)
