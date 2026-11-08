@@ -79,6 +79,14 @@ class TrainConfig:
     # Full step_XXXXXX.pt snapshots (with optimizer, ~0.5 GB at 46M params).
     # 0 means every save_every; last.pt is always refreshed every save_every.
     snapshot_every: int = 0
+    # Soft song-edge weighting of training crop starts. A crop whose start is
+    # within edge_start_seconds of the song start, or whose end is within
+    # edge_end_seconds of the song end, is kept with probability ramping
+    # smoothly (smoothstep) from edge_floor at the edge to 1. edge_floor 1 is off
+    # and reproduces the uniform-start schedule exactly. Validation is unchanged.
+    edge_floor: float = 1.0
+    edge_start_seconds: float = 0.0
+    edge_end_seconds: float = 0.0
 
     def __post_init__(self):
         for key in ('batch_size', 'grad_accum', 'max_steps', 'eval_every', 'save_every', 'eval_windows'):
@@ -98,6 +106,10 @@ class TrainConfig:
             raise ValueError('Sample intervals and counts cannot be negative')
         if not 0 <= self.prompt_seconds <= self.seconds or self.fixed_train_groups < 0 or self.fixed_start_frame < 0:
             raise ValueError('Invalid prompt or fixed-clip settings')
+        edges = (self.edge_floor, self.edge_start_seconds, self.edge_end_seconds)
+        if not all(math.isfinite(x) for x in edges) or not 0 < self.edge_floor <= 1 \
+                or self.edge_start_seconds < 0 or self.edge_end_seconds < 0:
+            raise ValueError('edge_floor must be in (0, 1] and edge ramps non-negative')
         check_model_codec(self.model)
 
     @classmethod

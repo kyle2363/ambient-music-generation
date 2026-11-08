@@ -55,11 +55,36 @@ slowed/sped-up uploads of training songs sat in validation/test.
 ## Training
 
 `configs/ar_encodec_v2.json`: width 512, 12 layers, 8/4 heads, FF 1536 (46.2M
-params), no dropout, **20-second crops**, batch 8 × accumulation 2, AdamW 3e-4
-with 1,000 warmup updates and cosine to 3e-5 over 100k updates, duration-weighted
-source sampling, `last.pt` every 500 updates, snapshots every 10k.
+params), residual/feed-forward dropout 0.1, weight decay 0.1 (matrices only),
+**20-second crops**, batch 8 × accumulation 2, AdamW 3e-4 with 1,000 warmup
+updates and cosine to 3e-5 over **15k updates** (about eight passes over the
+165.6 h training split; 8.6 h validation, 10.9 h test, 186.4 h total), duration-weighted source
+sampling, validation every 500 updates, `last.pt` every 500, snapshots and audio
+samples every 2,500. The first run plateaued while the LR was still near peak,
+so the horizon is sized to finish annealing; `--extend-steps` re-stretches the
+cosine and should not be used to lengthen a run that is already decaying.
+v2 result: full-validation CE 4.038 at 15k (still improving, train/val gap 0.13);
+prompted continuations held their level, but 4 of 6 unconditional samples
+drifted quiet or into digital silence.
 `configs/ar_encodec.json` is the first run's recipe (corpus v1, 10-second crops;
 best validation CE ≈ 3.935 at ~26k updates, flat from 24k).
+
+`configs/ar_encodec_v3.json` (what `Train_EnCodec_Burst.cmd` now runs, into
+`runs/ar_encodec_v3`) is v2 plus **14 layers** (52.5M params), 20k updates and
+**soft song-edge weighting**:
+a crop start is accepted with a smoothstep weight ramping from `edge_floor` 0.25
+at the song start (over 10 s) and at the song end (crop end within 20 s), so
+fade-outs and intros are sampled less but never excluded. The source choice and
+cache are unchanged; validation windows are unchanged, so CE compares with v2.
+On corpus v2 it cuts crops ending within 15 s of a song end from 11.1% to 6.7%
+and crops starting in the first 5 s from 3.7% to 1.8%. It barely changes exact
+digital silence (0.70% to 0.67% of crop frames), which sits mostly in gaps
+inside long mixes. Routine samples now use distinct mid-song validation
+prompts (6 unconditional, 4 continuations) and log the quiet fraction (250 ms
+windows below -45 dBFS) in `report.json` and `metrics.jsonl`.
+v3 result: full-validation CE 3.931 at 20k (−0.107 vs v2; per codebook
+2.95/3.87/4.28/4.62; train/val gap 0.19). Unconditional quiet fraction peaked
+near 33% at 10k and fell to 4% by 20k; continuations stayed at 0%.
 
 The trainer saves `last.pt`, periodic states, up to five best validation
 candidates and `best.pt`; final selection evaluates the candidates on full

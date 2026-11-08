@@ -110,6 +110,19 @@ def audio_summary(waveform):
             'spectral_centroid_hz': ((spectrum*frequency).sum()/spectrum.sum().clamp_min(1e-12)).item()}
 
 
+def quiet_summary(waveform, sample_rate, *, threshold_db=-45.0, window_seconds=0.25):
+    """Share of 250 ms windows below -45 dBFS RMS, overall and in the last half.
+    A collapse diagnostic for routine samples, not a quality score."""
+    x = waveform.float().flatten()
+    width = max(1, round(window_seconds*sample_rate))
+    n = x.numel()//width
+    if n == 0:
+        return {'quiet_fraction': 0.0, 'quiet_fraction_second_half': 0.0}
+    rms = x[:n*width].view(n, width).square().mean(1).sqrt()
+    quiet = (20*torch.log10(rms.clamp_min(1e-9)) < threshold_db).float()
+    return {'quiet_fraction': quiet.mean().item(), 'quiet_fraction_second_half': quiet[n//2:].mean().item()}
+
+
 def code_summary(codes):
     if codes.size(1) == 0:
         return []

@@ -124,3 +124,42 @@ def test_duration_weighted_sampling_is_deterministic_and_length_biased(encodec_m
     assert counts[longest] > 0 and counts[shortest] > 0
     uniform = store.training_descriptors(**{**kwargs, 'by_duration': False})
     assert uniform != picks
+
+
+def test_edge_weight_ramps_smoothly_from_floor():
+    from src.ar.data import edge_weight
+    assert edge_weight(0, 100, .25, 10, 20) == pytest.approx(.25)
+    assert edge_weight(100, 0, .25, 10, 20) == pytest.approx(.25)
+    assert edge_weight(0, 0, .25, 10, 20) == pytest.approx(.0625)
+    assert edge_weight(10, 20, .25, 10, 20) == 1.0 and edge_weight(5, 99, .25, 10, 20) == pytest.approx(.625)
+    assert edge_weight(0, 0, .25, 0, 0) == 1.0  # zero-width ramps disable an edge
+    middle = [edge_weight(t, 99, .25, 10, 0) for t in (0, 2.5, 5, 7.5, 10)]
+    assert middle == sorted(middle)
+
+
+def test_edge_weighting_moves_crops_inward_without_changing_sources(encodec_manifest):
+    store = CodeStore(encodec_manifest)
+    kwargs = dict(seed=7, microstep=3, batch_size=2000, frames=10, by_duration=True)
+    off = store.training_descriptors(**kwargs)
+    assert off == store.training_descriptors(**kwargs, edge_floor=1.0, edge_start_seconds=5, edge_end_seconds=5)
+    edges = dict(edge_floor=.1, edge_start_seconds=.3, edge_end_seconds=.3)
+    on = store.training_descriptors(**kwargs, **edges)
+    assert on == CodeStore(encodec_manifest).training_descriptors(**kwargs, **edges)
+    assert [d['group'] for d in on] == [d['group'] for d in off]
+    def edge_share(picks):
+        last = lambda d: store.groups[d['group']]['frames']-10
+        return np.mean([d['start'] < 5 or last(d)-d['start'] < 5 for d in picks])
+    assert edge_share(on) < .6*edge_share(off)
+    with pytest.raises(ValueError, match='edge_floor'):
+        TrainConfig(edge_floor=0.0)
+
+
+def test_routine_sample_prompts_come_from_distinct_mid_song_windows(encodec_manifest):
+    from src.ar.train import sample_prompt_descriptors
+    store = CodeStore(encodec_manifest)
+    windows = store.evaluation_descriptors('val', 10)
+    songs = windows[1::3]
+    picks = sample_prompt_descriptors(store, 10, len(songs))
+    assert len({d['group'] for d in picks}) == len(picks) and all(d in songs for d in picks)
+    more = sample_prompt_descriptors(store, 10, len(songs)+2)
+    assert len(more) == len(songs)+2 and all(d in windows for d in more) and more[:len(songs)] == songs

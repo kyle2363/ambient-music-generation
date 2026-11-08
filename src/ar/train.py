@@ -100,11 +100,11 @@ def append_metrics(path, *, kind, run_id, step, valid_tokens=0, train=None, vali
 
 
 def export_samples(model, store, config, step, device):
-    from .audio import audio_summary, code_summary
+    from .audio import audio_summary, code_summary, quiet_summary
     from .codecs import make_codec, write_wav
     from .sampling import sample_codes
     frames = math.ceil(config.seconds*store.frame_rate)
-    descriptors = store.evaluation_descriptors('val', frames)
+    prompts = sample_prompt_descriptors(store, frames, config.prompt_sample_count)
     directory = Path(config.out_dir)/'samples'/f'step_{step:06d}'
     directory.mkdir(parents=True, exist_ok=True)
     codec = make_codec(store.manifest['codec'], device=device)
@@ -114,7 +114,7 @@ def export_samples(model, store, config, step, device):
             prompt = None
             descriptor = None
             if kind == 'continuation':
-                descriptor = descriptors[i % len(descriptors)]
+                descriptor = prompts[i]
                 ref, lengths = store.batch([descriptor], frames)
                 prompt_frames = min(int(config.prompt_seconds*store.frame_rate), int(lengths[0]))
                 prompt = ref[:, :prompt_frames].to(device)
@@ -122,11 +122,28 @@ def export_samples(model, store, config, step, device):
             audio = codec.decode(codes, samples=round(config.seconds*codec.sample_rate))
             filename = f'{kind}_{i:02d}.wav'
             write_wav(directory/filename, audio, codec.sample_rate)
+            generated_from = round((prompt.size(1) if prompt is not None else 0)/store.frame_rate*codec.sample_rate)
             report.append({'file': filename, 'seed': config.seed+i, 'prompt': descriptor,
-                           'audio': audio_summary(audio), 'codebooks': code_summary(codes),
+                           'audio': audio_summary(audio),
+                           'generated_quiet': quiet_summary(audio[generated_from:], codec.sample_rate),
+                           'codebooks': code_summary(codes),
                            'generated_codebooks': code_summary(codes[:, prompt.size(1) if prompt is not None else 0:])})
     atomic_json(directory/'report.json', report)
     del codec
+    return {kind: sum(r['generated_quiet']['quiet_fraction'] for r in rows)/len(rows)
+            for kind in ('unconditional', 'continuation')
+            if (rows := [r for r in report if r['file'].startswith(kind)])}
+
+
+def sample_prompt_descriptors(store, frames, count):
+    """One mid-song window from each of `count` validation songs spread evenly
+    through the sorted validation list (fixed across checkpoints and runs)."""
+    windows = store.evaluation_descriptors('val', frames)
+    songs = windows[1::3]  # evaluation_descriptors gives each song at .1/.5/.9
+    if count <= len(songs):
+        return [songs[(i*len(songs))//count] for i in range(count)]
+    fallback = songs + windows[0::3] + windows[2::3]  # tiny splits: reuse other windows
+    return [fallback[i % len(fallback)] for i in range(count)]
 
 
 def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
@@ -170,6 +187,9 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
         from dataclasses import asdict
         from .config import ModelConfig
         saved_config['model'] = asdict(ModelConfig(**saved_config['model']))
+        # Checkpoints from before edge weighting existed trained with it off.
+        for key, value in (('edge_floor', 1.0), ('edge_start_seconds', 0.0), ('edge_end_seconds', 0.0)):
+            saved_config.setdefault(key, value)
         saved_config.pop('out_dir', None)
         requested.pop('out_dir', None)
         # Audio monitoring does not change weights, the data schedule, or loss.
@@ -223,7 +243,9 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
             for _ in range(config.grad_accum):
                 descriptors = store.training_descriptors(seed=config.seed, microstep=microstep,
                     batch_size=config.batch_size, frames=frames, fixed_groups=config.fixed_train_groups,
-                    fixed_start=config.fixed_start_frame, by_duration=config.sample_by_duration)
+                    fixed_start=config.fixed_start_frame, by_duration=config.sample_by_duration,
+                    edge_floor=config.edge_floor, edge_start_seconds=config.edge_start_seconds,
+                    edge_end_seconds=config.edge_end_seconds)
                 codes, lengths = store.batch(descriptors, frames)
                 codes, lengths = codes.to(device), lengths.to(device)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=config.bf16 and device.type == 'cuda'):
@@ -278,12 +300,14 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
                 save(out/'last.pt')
             if config.sample_every and step % config.sample_every == 0 and (config.sample_count or config.prompt_sample_count):
                 sample_started = time.perf_counter()
-                export_samples(model, store, config, step, str(device))
+                quiet = export_samples(model, store, config, step, str(device))
                 sample_seconds = time.perf_counter()-sample_started
-                print(f'Audio export: {config.sample_count+config.prompt_sample_count} samples in {sample_seconds:.1f}s', flush=True)
+                quiet_text = ', '.join(f'{k} {v:.0%} quiet' for k, v in quiet.items())
+                print(f'Audio export: {config.sample_count+config.prompt_sample_count} samples in {sample_seconds:.1f}s ({quiet_text})', flush=True)
                 append_metrics(out/'metrics.jsonl', kind='audio_export', run_id=run_id, step=step,
                                elapsed=time.perf_counter()-started,
-                               source={'seconds': sample_seconds, 'count': config.sample_count+config.prompt_sample_count})
+                               source={'seconds': sample_seconds, 'count': config.sample_count+config.prompt_sample_count,
+                                       'mean_quiet_fraction': quiet})
         save(out/'last.pt')
     except KeyboardInterrupt:
         # Only complete optimizer boundaries are resumable. Keep last.pt untouched.

@@ -202,6 +202,18 @@ def prepare_manifest(cache_dir, out, *, codec_weights=None, seed=42, split_from=
     return manifest
 
 
+def edge_weight(before_seconds, after_seconds, floor, start_seconds, end_seconds):
+    """Acceptance weight of a crop with `before_seconds` of song before it and
+    `after_seconds` after it: smoothstep ramps from `floor` at an edge to 1 once
+    the crop is `start_seconds`/`end_seconds` away from that edge."""
+    def ramp(distance, width):
+        if width <= 0:
+            return 1.0
+        t = min(1.0, max(0.0, distance/width))
+        return floor + (1-floor)*t*t*(3-2*t)
+    return ramp(before_seconds, start_seconds)*ramp(after_seconds, end_seconds)
+
+
 class CodeStore:
     def __init__(self, manifest_path, *, verify_hashes=True):
         self.path = Path(manifest_path)
@@ -261,9 +273,12 @@ class CodeStore:
         return torch.stack([x for x, _ in clips]), torch.tensor([n for _, n in clips], dtype=torch.long)
 
     def training_descriptors(self, *, seed, microstep, batch_size, frames,
-                             fixed_groups=0, fixed_start=750, by_duration=False):
+                             fixed_groups=0, fixed_start=750, by_duration=False,
+                             edge_floor=1.0, edge_start_seconds=0.0, edge_end_seconds=0.0):
         """by_duration picks a source with probability proportional to its length,
-        so every minute of audio is equally likely (default: uniform per source)."""
+        so every minute of audio is equally likely (default: uniform per source).
+        edge_floor < 1 softly down-weights crop starts near the song edges (see
+        edge_weight); the source choice is unchanged, only the position within it."""
         ids = self.manifest['splits']['train']
         if by_duration and not hasattr(self, '_duration_cdf'):
             import itertools
@@ -285,7 +300,17 @@ class CodeStore:
                     group_id = ids[bisect.bisect_right(self._duration_cdf, position)]
                 else:
                     group_id = rng.choice(ids)
-                start = rng.randint(0, max(0, self.groups[group_id]['frames']-frames))
+                last = max(0, self.groups[group_id]['frames']-frames)
+                start = rng.randint(0, last)
+                if edge_floor < 1 and last > 0:
+                    # Rejection sampling with the slot's own RNG: deterministic, and
+                    # the accept test never runs when the feature is off.
+                    for _ in range(10000):
+                        weight = edge_weight(start/self.frame_rate, (last-start)/self.frame_rate,
+                                             edge_floor, edge_start_seconds, edge_end_seconds)
+                        if rng.random() < weight:
+                            break
+                        start = rng.randint(0, last)
             descriptor = {'group': group_id, 'start': start}
             variants = self.groups[group_id].get('variants', [])
             if variants and not fixed:
