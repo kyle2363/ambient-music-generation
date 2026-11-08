@@ -3,6 +3,7 @@
 Does not start the corpus pilot or main run. All updates are foreground work.
 """
 import argparse
+import math
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -45,20 +46,22 @@ def main():
                        max_wall_seconds=remaining, finalize=False)
         resumed = True
     store = CodeStore(config.manifest)
+    frames = math.ceil(config.seconds*config.model.frame_rate)     # four seconds at the codec frame rate
+    half = frames//2
     descriptor = store.training_descriptors(seed=config.seed, microstep=0, batch_size=8,
-        frames=300, fixed_groups=8, fixed_start=config.fixed_start_frame)
-    reference, lengths = store.batch(descriptor, 300)
-    if not (lengths == 300).all():
+        frames=frames, fixed_groups=8, fixed_start=config.fixed_start_frame)
+    reference, lengths = store.batch(descriptor, frames)
+    if not (lengths == frames).all():
         raise ValueError('The fixed eight-clip gate requires complete four-second excerpts')
     model, checkpoint = load_model(result['checkpoint'], device=args.device)
-    prompt = reference[:, :150].to(args.device)
-    generated = sample_codes(model, 300, prompt=prompt, temperature=0, seed=config.seed)
-    accuracy = (generated[:, 150:].cpu() == reference[:, 150:]).float().mean((1, 2)).tolist()
-    preserved = bool(torch.equal(generated[:, :150].cpu(), reference[:, :150]))
+    prompt = reference[:, :half].to(args.device)
+    generated = sample_codes(model, frames, prompt=prompt, temperature=0, seed=config.seed)
+    accuracy = (generated[:, half:].cpu() == reference[:, half:]).float().mean((1, 2)).tolist()
+    preserved = bool(torch.equal(generated[:, :half].cpu(), reference[:, :half]))
     report = {'steps': result['step'], 'continuation_accuracy_per_clip': accuracy,
               'n_codebooks': config.model.n_codebooks,
               'resumed': resumed, 'first_checkpoint_step': first_step,
-              'per_codebook_continuation_accuracy': (generated[:, 150:].cpu() == reference[:, 150:]).float().mean((0, 1)).tolist(),
+              'per_codebook_continuation_accuracy': (generated[:, half:].cpu() == reference[:, half:]).float().mean((0, 1)).tolist(),
               'training_metrics': checkpoint['metrics'],
               'prompt_preserved': preserved,
               'passed': preserved and min(accuracy) >= .99 and (resumed or not args.check_resume),

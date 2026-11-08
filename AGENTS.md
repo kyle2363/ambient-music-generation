@@ -17,7 +17,9 @@
 
 - src/ar/ is the unconditional delayed-parallel AR runtime. Legacy flat AR, AE,
   and diffusion remain unchanged. New module commands are src.ar.data,
-  src.ar.review_codec, src.ar.encode, src.ar.train, src.ar.generate, src.ar.evaluate, src.ar.gui.
+  src.ar.encode (EnCodec corpus v2), src.ar.train, src.ar.generate, src.ar.evaluate,
+  src.ar.export_samples, src.ar.gui. DAC/guided experiment code was removed after
+  snapshot commit 1aee006; recover it from history rather than re-deriving it.
 - Frozen codecs (registry in src/ar/codecs.py): DAC 24 kHz/hop 320/75 Hz with two,
   four or eight 1024-entry books, or EnCodec-32k (active direction since 2026-11-07):
   32 kHz/hop 640/50 Hz, four 2048-entry books.
@@ -40,11 +42,15 @@
   repeated source-stem variants form one identity before 90/5/5 splitting.
   No loudness-biased sampling. Deterministic source descriptors depend on seed,
   completed microstep, and batch slot.
-- Corpus encoding is explicit and foreground-only. Rerunning the same
-  src.ar.encode command resumes atomic 30-second chunks with strict input,
-  codec, implementation and chunk hash checks. No automatic training follows.
-  Later augmentation writes a separate cache; variants share source identity
-  and split, are sampled only for training, and never augment validation/test.
+- Corpus encoding is explicit, foreground-only and corpus-scale (needs the user's
+  readiness). Rerunning the same src.ar.encode command resumes per-recording
+  atomic outputs with plan fingerprint and array hash checks. No automatic
+  training follows. Corpus v2 (data/encodec_corpus_v2): 40 dB edge trim, first
+  20 minutes, -16 LUFS integrated with a -1 dBTP gain-only ceiling, splits over
+  song families (title with artist/bitrate/variant annotations removed, unioned
+  with exact duplicates). Never write into data/encodec_corpus (v1, the
+  inventory and the first run's data). Augmentation, if added, writes a separate
+  cache; variants share source identity and split and never augment validation/test.
 - Validation windows stay fixed. Test data is not used by training or selection.
   Near-duplicate audio with different IDs and codes remains a known limitation.
 - Checkpoint v2 uses plain dictionaries/tensors and weights_only=True, strict
@@ -64,8 +70,9 @@ updates test masks, chunked caching, causality, prompts, deduplication, strict
 fresh-process loading, exact resumption, audio duration, and GUI construction.
 
 bench.ar_v2_smoke is a separately announced check: two width-128 models on one
-four-second clip, at most 45 training seconds per seed. It must never launch pilot
-or base configs. configs/ar_pilot.json and configs/ar_base.json require the user's
+four-second clip, at most 45 training seconds per seed (frames derive from the
+config's codec frame rate). It must never launch full configs.
+configs/ar_encodec.json and configs/ar_encodec_v2.json require the user's
 readiness before any sustained training run.
 
 Historical instructions are in docs/legacy/AGENTS_PRE_AR_V2.md and apply only when

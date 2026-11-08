@@ -15,7 +15,7 @@ from .train import evaluate, train_unigram
 def main():
     parser = argparse.ArgumentParser(description='Evaluate a frozen AR checkpoint. Test split access is explicit.')
     parser.add_argument('--checkpoint', required=True)
-    parser.add_argument('--manifest', default='data/ar_manifest.json')
+    parser.add_argument('--manifest', default='data/encodec_corpus_v2/manifest.json')
     parser.add_argument('--out', required=True)
     parser.add_argument('--split', choices=('val', 'test'), default='val')
     parser.add_argument('--device', default='cpu')

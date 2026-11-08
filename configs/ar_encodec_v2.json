@@ -1,0 +1,32 @@
+{
+  "model": {
+    "n_codebooks": 4,
+    "vocab_size": 2048,
+    "frame_rate": 50,
+    "d_model": 512,
+    "n_layers": 12,
+    "n_heads": 8,
+    "n_kv_heads": 4,
+    "ff_hidden": 1536,
+    "dropout": 0.0,
+    "max_seq_len": 2304
+  },
+  "manifest": "data/encodec_corpus_v2/manifest.json",
+  "out_dir": "runs/ar_encodec_v2",
+  "seconds": 20,
+  "batch_size": 8,
+  "grad_accum": 2,
+  "max_steps": 100000,
+  "warmup_steps": 1000,
+  "lr": 0.0003,
+  "min_lr": 3e-05,
+  "eval_every": 1000,
+  "save_every": 500,
+  "snapshot_every": 10000,
+  "eval_windows": 64,
+  "sample_every": 5000,
+  "sample_count": 2,
+  "prompt_sample_count": 2,
+  "prompt_seconds": 3,
+  "sample_by_duration": true
+}

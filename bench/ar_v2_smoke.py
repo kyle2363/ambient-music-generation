@@ -2,6 +2,7 @@
 from dataclasses import replace
 import argparse
 import json
+import math
 from pathlib import Path
 import time
 
@@ -17,7 +18,7 @@ from src.ar.train import train
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--manifest', default='data/ar_manifest.json')
+    parser.add_argument('--manifest', default='data/encodec_corpus/manifest.json')
     parser.add_argument('--out-dir', default='runs/ar_checks')
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--seconds-per-seed', type=float, default=45)
@@ -27,23 +28,24 @@ def main():
     torch.set_num_threads(2)
     store = CodeStore(args.manifest)
     template = TrainConfig.load('configs/ar_overfit.json')
+    frames = math.ceil(template.seconds*template.model.frame_rate)   # four seconds at the codec frame rate
     results = []
     for seed in (42, 43):
         cfg = replace(template, manifest=args.manifest, seed=seed,
                       out_dir=str(Path(args.out_dir)/f'seed_{seed}'))
         result = train(cfg, device=args.device, max_wall_seconds=args.seconds_per_seed, finalize=False)
         model, checkpoint = load_model(result['checkpoint'], device=args.device)
-        descriptor = store.training_descriptors(seed=seed, microstep=0, batch_size=1, frames=300,
-                                                fixed_groups=1, fixed_start=750)
-        reference, lengths = store.batch(descriptor, 300)
+        descriptor = store.training_descriptors(seed=seed, microstep=0, batch_size=1, frames=frames,
+                                                fixed_groups=template.fixed_train_groups, fixed_start=template.fixed_start_frame)
+        reference, lengths = store.batch(descriptor, frames)
         reference, lengths = reference.to(args.device), lengths.to(args.device)
-        sequence, valid = delayed_pattern(reference, lengths)
+        sequence, valid = delayed_pattern(reference, lengths, model.config.vocab_size)
         with torch.inference_mode():
             ce = float(masked_metrics(model(sequence[:, :-1]), sequence[:, 1:], valid[:, 1:])[0])
-            generated = sample_codes(model, 300, temperature=0, seed=seed)
+            generated = sample_codes(model, frames, temperature=0, seed=seed)
             accuracy = float((generated == reference).float().mean())
-            first, cache = model(sequence[:, :100], use_cache=True)
-            second, cache = model(sequence[:, 100:-1], cache, use_cache=True)
+            first, cache = model(sequence[:, :frames//3], use_cache=True)
+            second, cache = model(sequence[:, frames//3:-1], cache, use_cache=True)
             full = model(sequence[:, :-1])
             cached = torch.cat((first, second), 1)
         record = {'seed': seed, 'steps': result['step'], 'training_ce': ce,

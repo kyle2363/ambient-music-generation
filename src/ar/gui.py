@@ -12,7 +12,7 @@ def build_ui():
     import gradio as gr
     with gr.Blocks(title='AR Music Generator v2', analytics_enabled=False) as app:
         gr.Markdown('# AR Music Generator v2\nLoad a trained AR v2 checkpoint. Legacy checkpoints require the legacy GUI.')
-        checkpoint = gr.Textbox(label='AR v2 checkpoint path', value='runs/ar_pilot/best.pt')
+        checkpoint = gr.Textbox(label='AR v2 checkpoint path', value='runs/ar_encodec/best.pt')
         with gr.Row():
             device = gr.Dropdown(['cpu', 'cuda'], value='cpu', label='Device')
             load = gr.Button('Load checkpoint')

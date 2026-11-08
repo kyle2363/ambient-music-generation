@@ -1,80 +1,213 @@
-"""Resumable foreground DAC corpus encoding; never launches training.
+"""Resumable EnCodec-32k corpus encoding (corpus v2); never launches training.
 
-Rerun the identical command to resume. Original chunks are immutable. Optional
-augmentation builds a separate combined dataset from a completed original cache.
+The source inventory (recordings, artists and exact-duplicate groups) comes
+from an existing EnCodec cache (default: data/encodec_corpus). Each recording is
+decoded, mixed to mono, resampled to 32 kHz and 40 dB edge-trimmed, then:
+
+* capped to its first MAX_MINUTES minutes (hour-long loops and mixes no longer
+  dominate duration-weighted sampling);
+* loudness-normalized to TARGET_LUFS integrated (ITU-R BS.1770), turned down
+  further if needed so the 4x-oversampled true peak stays at or below
+  TRUE_PEAK_DBTP. No limiter or compression is applied;
+* encoded in 30-second chunks.
+
+Splits are redrawn 90/5/5 over *song families*: an original and its slowed,
+reverb, sped-up, loop or extended uploads share one family, so they can never
+land in different splits. Exact duplicates are always in one family.
+
+Stop with Ctrl+C; rerun the same command to resume (finished recordings are
+kept). The trainable manifest.json appears only after every recording is done.
+
+    .venv-ar/Scripts/python.exe -m src.ar.encode --out-dir data/encodec_corpus_v2 --device cuda
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
-import shutil
+import re
+import subprocess
+import time
 
 import numpy as np
 import torch
 
-from .audio import Codec
-from .build_cache import ENCODING, preprocess_source
-from .data import (CodeStore, atomic_json, atomic_replace, codec_geometry, default_codec_weights,
-                   file_hash, fingerprint, prepare_manifest, source_identity)
+from .codecs import ENCODEC, codec_geometry, default_codec_weights, EncodecCodec
+from .data import CodeStore, atomic_json, atomic_replace, file_hash, fingerprint, prepare_manifest
 
-AUDIO_EXTENSIONS = {'.mp3', '.wav', '.flac', '.ogg', '.aac', '.opus', '.m4a', '.aiff', '.aif'}
+SAMPLE_RATE = 32000
+CHUNK_SECONDS = 30
+MAX_MINUTES = 20
+TARGET_LUFS = -16.0
+TRUE_PEAK_DBTP = -1.0
+MAX_GAIN_DB = 30.0
+SPLIT_SEED = 42
+SETTINGS = {'mono': 'channel_mean', 'sample_rate': SAMPLE_RATE,
+            'trim': {'top_db': 40, 'frame_length': 2048, 'hop_length': 512},
+            'max_seconds_after_trim': MAX_MINUTES*60,
+            'normalization': {'method': 'bs1770_integrated', 'target_lufs': TARGET_LUFS,
+                              'true_peak_dbtp': TRUE_PEAK_DBTP, 'true_peak_oversample': 4,
+                              'max_gain_db': MAX_GAIN_DB, 'limiter': None},
+            'chunk_seconds': CHUNK_SECONDS, 'bandwidth_kbps': 2.2, 'precision': 'float32_no_tf32',
+            'splits': {'unit': 'title_family_v1', 'ratios': [.9, .05, .05], 'seed': SPLIT_SEED},
+            'augmentation': None}
+
+# Upload-variant markers removed when deriving a song family from a file name.
+VARIANT_WORDS = (r'slowed|reverb|sped|speed|pitched|nightcore|loop|hour|extended|version|edit|remix|remaster'
+                 r'|reprise|8d|bass boosted')
 
 
 def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
-def stamped(payload):
-    return {**payload, 'fingerprint': fingerprint(payload)}
+def family_key(path):
+    """Song family of a recording: lower-cased title with artist prefix, bitrate tag
+    and upload-variant annotations removed ('Artist - Song (Slowed + Reverb)' -> 'song')."""
+    name = Path(str(path).replace('\\', '/')).name.lower()
+    name = re.sub(r'\.(aac|opus|mp3|wav|flac|m4a|ogg|webm)$', '', name)
+    name = re.sub(r'\(\d+kbit_\w+\)', '', name)
+    name = re.sub(rf'[\(\[][^\)\]]*(?:{VARIANT_WORDS})[^\)\]]*[\)\]]', '', name)
+    name = re.sub(rf'\b(?:\d+\s*)?(?:{VARIANT_WORDS})\b.*$', '', name)  # unbracketed '... slowed 1 hour loop'
+    name = name.split(' - ', 1)[-1]
+    key = re.sub(r'[^\w]+', ' ', name).strip()
+    return key or Path(str(path).replace('\\', '/')).stem.lower()
 
 
-def checked_json(path):
-    value = read_json(path)
-    if fingerprint({k:v for k,v in value.items() if k != 'fingerprint'}) != value.get('fingerprint'):
-        raise ValueError(f'Invalid encoding state fingerprint: {path}')
-    return value
+def assign_family_splits(sources, linked_stems=(), seed=SPLIT_SEED):
+    """stem -> split. Families (unioned with every `linked_stems` group, e.g. exact
+    duplicates) are ordered by a seeded hash and filled 90/5/5 by family count."""
+    parent = {s['stem']: s['stem'] for s in sources}
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    def union(a, b):
+        a, b = find(a), find(b)
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    first = {}
+    for s in sources:
+        key = family_key(s['path'])
+        if key in first:
+            union(s['stem'], first[key])
+        first.setdefault(key, s['stem'])
+    for stems in linked_stems:
+        stems = [x for x in stems if x in parent]
+        for other in stems[1:]:
+            union(stems[0], other)
+    families = sorted({find(s['stem']) for s in sources},
+                      key=lambda root: hashlib.sha256(f'{seed}:{root}'.encode()).hexdigest())
+    n_train, n_val = math.floor(len(families)*.9), math.floor(len(families)*.05)
+    if min(n_train, n_val, len(families)-n_train-n_val) <= 0:
+        raise ValueError('At least 20 song families are required for the 90/5/5 split')
+    split_of = {root: 'train' if i < n_train else 'val' if i < n_train+n_val else 'test'
+                for i, root in enumerate(families)}
+    return {s['stem']: split_of[find(s['stem'])] for s in sources}
 
 
-def file_stamp(path):
-    stat = Path(path).stat()
-    return {'size': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
+def true_peak(waveform, oversample=4, block_seconds=60):
+    """Max |x| after oversampling (approximates BS.1770 true peak), computed in blocks."""
+    import torchaudio
+    block, pad, peak = block_seconds*SAMPLE_RATE, 64, 0.
+    for start in range(0, waveform.size(-1), block):
+        segment = waveform[:, max(0, start-pad):start+block+pad]
+        up = torchaudio.functional.resample(segment, SAMPLE_RATE, SAMPLE_RATE*oversample)
+        peak = max(peak, float(up.abs().max()))
+    return max(peak, float(waveform.abs().max()))
 
 
-def implementation_fingerprint():
-    root = Path(__file__).parent
-    sources = {}
-    for name in ('encode.py','build_cache.py','audio.py'):
-        content = (root/name).read_bytes()
-        if name == 'encode.py':
-            current = (b"def implementation_fingerprint():\n    root = Path(__file__).parent\n"
-                b"    sources = {}\n    for name in ('encode.py','build_cache.py','audio.py'):\n"
-                b"        content = (root/name).read_bytes()\n        if name == 'build_cache.py':\n"
-                b"            # The FFmpeg watchdog is operational policy. Raising its timeout\n"
-                b"            # must not invalidate already committed, bit-identical chunks.\n"
-                b"            content = content.replace(b'timeout=300', b'timeout=30')\n"
-                b"        sources[name] = hashlib.sha256(content).hexdigest()\n"
-                b"    return fingerprint(sources)")
-            previous = (b"def implementation_fingerprint():\n    root = Path(__file__).parent\n"
-                b"    return fingerprint({name:file_hash(root/name) for name in ('encode.py','build_cache.py','audio.py')})")
-            content = content.replace(current, previous)
-        if name == 'build_cache.py':
-            # The FFmpeg watchdog is operational policy. Raising its timeout
-            # must not invalidate already committed, bit-identical chunks.
-            content = content.replace(b'timeout=300', b'timeout=30')
-        sources[name] = hashlib.sha256(content).hexdigest()
-    return fingerprint(sources)
+def normalize_loudness(waveform):
+    """-> (waveform, stats). Integrated-loudness gain, then turned down if the true peak
+    would exceed the ceiling. Near-silent/ungated material falls back to peak scaling."""
+    import pyloudnorm
+    measured = float(pyloudnorm.Meter(SAMPLE_RATE).integrated_loudness(waveform[0].double().numpy()))
+    if math.isfinite(measured):
+        gain_db = min(TARGET_LUFS - measured, MAX_GAIN_DB)
+        method = 'lufs'
+    else:
+        gain_db = min(-20*math.log10(max(float(waveform.abs().max()), 1e-9)) + TRUE_PEAK_DBTP, MAX_GAIN_DB)
+        method = 'peak_fallback'
+    scaled = waveform*10**(gain_db/20)
+    peak_db = 20*math.log10(max(true_peak(scaled), 1e-12))
+    if peak_db > TRUE_PEAK_DBTP:
+        gain_db -= peak_db - TRUE_PEAK_DBTP
+        scaled = waveform*10**(gain_db/20)
+        method += '_peak_limited'
+    return scaled.contiguous(), {'loudness_lufs_before': round(measured, 2) if math.isfinite(measured) else None,
+                                 'gain_db': round(gain_db, 2), 'method': method}
+
+
+def load_mono(path):
+    import soundfile as sf
+    import torchaudio
+    try:
+        values, sr = sf.read(path, dtype='float32', always_2d=True)
+        loader = 'soundfile'
+    except (RuntimeError, ValueError, sf.LibsndfileError):
+        out = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(path), '-f', 'wav', '-acodec', 'pcm_f32le', 'pipe:1'],
+                             capture_output=True, check=True, timeout=600).stdout
+        values, sr = sf.read(io.BytesIO(out), dtype='float32', always_2d=True)
+        loader = 'ffmpeg_pcm_f32le'
+    waveform = torch.from_numpy(values.T.copy()).float().mean(0, keepdim=True)
+    return torchaudio.functional.resample(waveform, int(sr), SAMPLE_RATE), int(sr), loader
+
+
+def preprocess(path, max_seconds=MAX_MINUTES*60):
+    """Decode a recording -> float32 [1, samples] at 32 kHz: trimmed, capped, loudness-normalized."""
+    import librosa
+    waveform, sr, loader = load_mono(path)
+    if not waveform.numel() or not torch.isfinite(waveform).all():
+        raise ValueError(f'Empty or nonfinite recording: {path}')
+    _, bounds = librosa.effects.trim(waveform[0].numpy(), **SETTINGS['trim'])
+    waveform = waveform[:, int(bounds[0]):int(bounds[1])]
+    if waveform.size(-1) < 2*SAMPLE_RATE:
+        raise ValueError(f'Recording too short after trimming: {path}')
+    trimmed = int(waveform.size(-1))
+    waveform = waveform[:, :int(max_seconds*SAMPLE_RATE)]
+    waveform, loudness = normalize_loudness(waveform)
+    return waveform, {'path': str(path), 'source_sample_rate': sr, 'loader': loader,
+                      'trim_samples': [int(x) for x in bounds], 'trimmed_samples': trimmed,
+                      'capped': trimmed > waveform.size(-1), 'samples': int(waveform.size(-1)),
+                      'loudness': loudness}
+
+
+def make_plan(base_manifest, weights, device, limit=None):
+    base = CodeStore(base_manifest, verify_hashes=False)
+    index = read_json(base.manifest['cache_index'])
+    artists = read_json(Path(base.manifest['cache_index']).parent/'artist_map.json')
+    sources = []
+    for song in index['songs']:
+        if song.get('augmentation'):
+            continue
+        sources.append({'stem': song['stem'], 'source_id': song.get('source_id', song['stem']),
+                        'path': song['source']['path'], 'artists': artists.get(song['stem'], [])})
+    sources.sort(key=lambda s: s['stem'])
+    split_of = assign_family_splits(sources, [g['stems'] for g in base.groups.values()])
+    for s in sources:
+        s['split'] = split_of[s['stem']]
+    if limit:  # bounded smoke subset: keep all three splits represented
+        by_split = {k: [s for s in sources if s['split'] == k] for k in ('train', 'val', 'test')}
+        sources = by_split['train'][:max(1, limit-4)] + by_split['val'][:2] + by_split['test'][:2]
+    codec = {**codec_geometry(4, ENCODEC), 'weights_sha256': file_hash(weights),
+             'encoding_provenance': 'encodec_source_reencode_v2', 'encoder_settings': SETTINGS,
+             'encoder_runtime': {'torch': str(torch.__version__), 'device': device}}
+    plan = {'format_version': 2, 'base_manifest_fingerprint': base.fingerprint, 'codec': codec,
+            'limit': limit, 'sources': sources}
+    return {**plan, 'fingerprint': fingerprint(plan)}
 
 
 @contextmanager
 def writer_lock(out):
     """OS locks release even after a crash; a leftover lock file is harmless."""
-    path = Path(out)/'writer.lock'
-    handle = path.open('a+b')
+    handle = (Path(out)/'writer.lock').open('a+b')
     handle.seek(0, 2)
     if handle.tell() == 0:
         handle.write(b'0')
@@ -112,115 +245,7 @@ def encoder_precision():
         torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
 
 
-def make_plan(audio_dir, split_from, *, weights, device='cpu', codebooks=8,
-              base_cache=None, augmentation='none', variant=1, seed=42):
-    if augmentation not in ('none', 'pitch-v1') or type(variant) is not int or variant < 1:
-        raise ValueError('Invalid augmentation or variant number')
-    if augmentation == 'none' and base_cache:
-        raise ValueError('--base-cache is for an explicit augmentation job')
-    if augmentation != 'none':
-        if not base_cache:
-            raise ValueError('Augmentation requires a completed --base-cache')
-        base = Path(base_cache).resolve()
-        parent = checked_json(base/'job.json')
-        if parent['augmentation'] != 'none':
-            raise ValueError('Use the original-only cache as --base-cache')
-        if parent['implementation_fingerprint'] != implementation_fingerprint():
-            raise ValueError('Encoder implementation changed since original encoding')
-        store = CodeStore(base/'manifest.json')
-        if store.manifest['codec']['weights_sha256'] != file_hash(weights) or store.n_codebooks != codebooks:
-            raise ValueError('Augmentation codec differs from the original cache')
-        if parent['codec']['encoder_runtime'] != {'torch': str(torch.__version__), 'device': device,
-                'precision': 'float32_no_tf32', 'deterministic': True}:
-            raise ValueError('Augmentation encoder runtime differs from the original cache')
-        return stamped({**{k:v for k,v in parent.items() if k != 'fingerprint'},
-            'augmentation': augmentation, 'variant': variant, 'seed': seed,
-            'base_cache': str(base), 'base_fingerprint': store.fingerprint})
-
-    donor = CodeStore(split_from)
-    # Union old exact duplicates and augmentation aliases transitively. Original
-    # recordings, rather than previously leaked augmented assignments, own splits.
-    roots, old_splits, original_splits, artists = {}, {}, {}, {}
-    def find(x):
-        roots.setdefault(x, x)
-        if roots[x] != x:
-            roots[x] = find(roots[x])
-        return roots[x]
-    for split, ids in donor.manifest['splits'].items():
-        for group_id in ids:
-            group = donor.groups[group_id]
-            identities = [source_identity(stem) for stem in group['stems']]
-            for identity in identities:
-                a, b = find(identities[0]), find(identity)
-                roots[max(a,b)] = min(a,b)
-            for stem in group['stems']:
-                identity = source_identity(stem)
-                old_splits.setdefault(identity, set()).add(split)
-                artists.setdefault(identity, set()).update(group['artists'])
-                if identity == stem:
-                    original_splits.setdefault(identity, set()).add(split)
-    assignments = {}
-    for identity, splits in original_splits.items():
-        assignments.setdefault(find(identity), set()).update(splits)
-    ambiguous = {key:sorted(value) for key,value in assignments.items() if len(value) != 1}
-    if ambiguous:
-        raise ValueError(f'Ambiguous original-source split assignments: {ambiguous}')
-
-    root = Path(audio_dir).resolve()
-    sources, unknown = [], []
-    for path in sorted(root.rglob('*')):
-        if path.suffix.lower() not in AUDIO_EXTENSIONS or not path.is_file():
-            continue
-        names = [str(path)]
-        if path.is_relative_to(Path.cwd()):
-            names.append(str(path.relative_to(Path.cwd())))
-        candidates = {hashlib.md5(name.encode()).hexdigest()[:16] for name in names}
-        matches = candidates & original_splits.keys()
-        if len(matches) != 1:
-            unknown.append(str(path))
-            continue
-        stem = matches.pop()
-        identity = find(stem)
-        sources.append({'stem': stem, 'source_id': identity, 'path': str(path),
-            'file_stamp': file_stamp(path), 'split': next(iter(assignments[identity])),
-            'artists': sorted(artists[stem])})
-    present = {source['stem'] for source in sources}
-    missing = sorted(set(original_splits)-present)
-    if unknown or missing:
-        raise ValueError(f'Source inventory mismatch; unmatched files={unknown}; missing source IDs={missing}')
-    if not sources:
-        raise ValueError('No source recordings found')
-    codec = {**codec_geometry(codebooks), 'weights_sha256': file_hash(weights),
-        'encoding_provenance': 'resumable_source_reencode_v1', 'encoder_settings': ENCODING,
-        'encoder_runtime': {'torch': str(torch.__version__), 'device': device,
-                           'precision': 'float32_no_tf32', 'deterministic': True}}
-    return stamped({'format_version': 1, 'implementation_fingerprint': implementation_fingerprint(),
-        'audio_dir': str(root), 'codec': codec,
-        'split_from': str(Path(split_from).resolve()), 'donor_fingerprint': donor.fingerprint,
-        'split_policy': 'original_assignments; augmented_aliases_inherit_source',
-        'old_augmented_split_conflicts': {key:sorted(value) for key,value in old_splits.items() if len(value)>1},
-        'sources': sources, 'chunk_samples': 30*24000, 'augmentation': 'none',
-        'variant': 0, 'seed': seed, 'base_cache': None})
-
-
-def augmentation_waveform(waveform, source, plan):
-    if plan['augmentation'] == 'none':
-        return waveform, None
-    import librosa
-    digest = hashlib.sha256(f'{plan["seed"]}:{source["source_id"]}:{plan["variant"]}'.encode()).digest()
-    semitones = -2+4*int.from_bytes(digest[:8], 'little')/(2**64-1)
-    values = librosa.effects.pitch_shift(waveform[0].numpy(), sr=24000, n_steps=semitones)
-    output = torch.from_numpy(np.asarray(values, dtype=np.float32)).unsqueeze(0)
-    if output.shape != waveform.shape or not torch.isfinite(output).all():
-        raise ValueError('Augmentation returned invalid audio')
-    peak = output.abs().max()
-    if peak > 0:
-        output = output/peak*.99
-    return output, {'algorithm': 'pitch-v1', 'variant': plan['variant'],
-                    'seed': plan['seed'], 'semitones': semitones}
-
-
-def atomic_array(path, values):
+def atomic_npy(path, values):
     temporary = path.with_suffix('.tmp')
     with temporary.open('wb') as handle:
         np.save(handle, values, allow_pickle=False)
@@ -229,179 +254,131 @@ def atomic_array(path, values):
     atomic_replace(temporary, path)
 
 
-def checked_chunk(out, record, k):
-    path = out/record['file']
-    if path.parent.resolve() != (out/'chunks').resolve() or file_hash(path) != record['sha256']:
-        raise ValueError(f'Encoded chunk changed: {path}')
-    values = np.load(path, allow_pickle=False)
-    if values.dtype != np.int16 or values.shape != (record['frames'], k) or not values.size or values.min()<0 or values.max()>1023:
-        raise ValueError(f'Invalid encoded chunk: {path}')
-    return values
+def done_record(out, stem):
+    record_path, array_path = out/'songs'/f'{stem}.json', out/'songs'/f'{stem}.npy'
+    if not record_path.exists() or not array_path.exists():
+        return None
+    record = read_json(record_path)
+    if file_hash(array_path) != record['sha256']:
+        raise ValueError(f'Encoded recording changed on disk: {array_path}')
+    return record
 
 
-def selected_sources(plan):
-    return [source for source in plan['sources'] if plan['augmentation']=='none' or source['split']=='train']
+@torch.inference_mode()
+def encode_waveform(codec, waveform, batch_chunks=8):
+    chunk = CHUNK_SECONDS*SAMPLE_RATE
+    full = waveform.size(-1)//chunk
+    parts = []
+    for start in range(0, full, batch_chunks):
+        n = min(batch_chunks, full-start)
+        batch = waveform[0, start*chunk:(start+n)*chunk].reshape(n, chunk)
+        parts.extend(codec.encode(batch).cpu())          # each [1500, 4]
+    if waveform.size(-1) > full*chunk:
+        parts.append(codec.encode(waveform[:, full*chunk:]).cpu()[0])
+    codes = torch.cat(parts, 0)
+    expected = math.ceil(waveform.size(-1)/codec.hop_length)
+    if codes.shape != (expected, 4) or bool(((codes < 0) | (codes >= 2048)).any()):
+        raise ValueError(f'EnCodec returned invalid codes {tuple(codes.shape)} (expected {expected} frames)')
+    return codes.numpy().astype(np.int16)
 
 
 def assemble(out, plan, weights):
-    """Publish only a complete, audited cache; shard journals remain resumable."""
-    k = plan['codec']['n_codebooks']
-    songs, artist_map, offset = [], {}, 0
+    songs, artist_map, splits, offset = [], {}, {}, 0
     with (out/'cache.bin.tmp').open('wb') as handle:
-        if plan['base_cache']:
-            base = CodeStore(Path(plan['base_cache'])/'manifest.json')
-            if base.fingerprint != plan['base_fingerprint']:
-                raise ValueError('Base cache changed')
-            index = read_json(base.manifest['cache_index'])
-            with open(base.manifest['cache_bin'], 'rb') as src:
-                shutil.copyfileobj(src, handle, length=4*1024*1024)
-            songs = index['songs'].copy()
-            offset = index['frames']
-            artist_map.update(read_json(Path(plan['base_cache'])/'artist_map.json'))
-        for source in selected_sources(plan):
-            state = checked_json(out/'state'/f'{source["stem"]}.json')
-            if not state['complete'] or state['job_fingerprint'] != plan['fingerprint']:
-                raise ValueError('Cannot assemble incomplete source state')
-            frames = 0
-            for record in state['chunks']:
-                values = checked_chunk(out, record, k)
-                handle.write(values.tobytes())
-                frames += len(values)
-            if frames != math.ceil(state['samples']/320):
-                raise ValueError('Encoded duration disagrees with source state')
-            stem = source['stem'] if not state['augmentation'] else f'{source["stem"]}_aug{plan["variant"]}'
-            songs.append({'stem': stem, 'source_id': source['source_id'], 'offset': offset,
-                'T': frames, 'source': state['provenance'], 'augmentation': state['augmentation']})
-            artist_map[stem] = source['artists']
-            offset += frames
+        for source in plan['sources']:
+            record = done_record(out, source['stem'])
+            values = np.load(out/'songs'/f'{source["stem"]}.npy', allow_pickle=False)
+            handle.write(values.tobytes())
+            songs.append({'stem': source['stem'], 'source_id': source['source_id'], 'offset': offset,
+                          'T': int(len(values)), 'source': record['provenance'], 'augmentation': None})
+            artist_map[source['stem']] = source['artists']
+            splits[source['stem']] = source['split']
+            offset += len(values)
         handle.flush()
         os.fsync(handle.fileno())
     atomic_replace(out/'cache.bin.tmp', out/'cache.bin')
-    atomic_json(out/'cache.index.json', {'n_q': k, 'dtype': 'int16', 'frames': offset,
-                                       'codec': plan['codec'], 'songs': songs})
+    atomic_json(out/'cache.index.json', {'n_q': 4, 'dtype': 'int16', 'frames': offset,
+                                         'codec': plan['codec'], 'songs': songs})
     atomic_json(out/'artist_map.json', artist_map)
-    source_splits = {s['stem']:s['split'] for s in plan['sources']}
-    manifest = prepare_manifest(out, out/'manifest.json', codec_weights=weights, source_splits=source_splits)
-    summary = {'complete': True, 'manifest': str(out/'manifest.json'),
-        'dataset_fingerprint': manifest['fingerprint'], 'job_fingerprint': plan['fingerprint'],
-        'sources': len(selected_sources(plan)), 'hours': offset/75/3600,
-        'splits': {key:len(value) for key,value in manifest['splits'].items()},
-        'augmentation': plan['augmentation'], 'training_started': False}
+    manifest = prepare_manifest(out, out/'manifest.json', codec_weights=weights, source_splits=splits)
+    capped = sum(s['source'].get('capped', False) for s in songs)
+    summary = {'complete': True, 'manifest': str(out/'manifest.json'), 'dataset_fingerprint': manifest['fingerprint'],
+               'recordings': len(songs), 'capped_recordings': capped, 'hours': offset/50/3600,
+               'splits': {k: len(v) for k, v in manifest['splits'].items()}, 'training_started': False}
     atomic_json(out/'complete.json', summary)
     return summary
 
 
-def encode_corpus(plan, out_dir, *, weights, device='cpu', plan_only=False, stop_after_chunks=None):
-    if plan.get('implementation_fingerprint') != implementation_fingerprint():
-        raise ValueError('Encoder implementation changed; restore the version used by this job')
-    if fingerprint({k:v for k,v in plan.items() if k != 'fingerprint'}) != plan.get('fingerprint'):
-        raise ValueError('Invalid encoding plan fingerprint')
-    if stop_after_chunks is not None and stop_after_chunks < 1:
-        raise ValueError('stop_after_chunks must be positive')
+def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4, stop_after=None):
+    weights = default_codec_weights(ENCODEC)
+    plan = make_plan(base_manifest, weights, device, limit)
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     with writer_lock(out), encoder_precision():
-        job_path = out/'job.json'
-        if job_path.exists():
-            if checked_json(job_path) != plan:
-                raise ValueError('Resume settings, source inventory or encoder runtime changed; use the original command')
+        job = out/'job.json'
+        if job.exists():
+            if read_json(job)['fingerprint'] != plan['fingerprint']:
+                raise ValueError('Sources, settings or device changed since this job started; use a new --out-dir')
         else:
-            if set(out.iterdir()) != {out/'writer.lock'}:
-                raise ValueError('Output is not an encoder-owned directory; choose a new directory')
-            atomic_json(job_path, plan)
-        if plan_only:
-            counts = {split:len({s['source_id'] for s in plan['sources'] if s['split']==split}) for split in ('train','val','test')}
-            return {'planned': True, 'sources': len(selected_sources(plan)), 'source_splits': counts,
-                    'old_conflicts_resolved': len(plan['old_augmented_split_conflicts']), 'encoding_started': False}
-        if file_hash(weights) != plan['codec']['weights_sha256']:
-            raise ValueError('Codec weights changed')
-        if plan['codec']['encoder_runtime']['device'] != device:
-            raise ValueError('Resume device differs from frozen encoder runtime')
-        if plan['base_cache']:
-            if CodeStore(Path(plan['base_cache'])/'manifest.json').fingerprint != plan['base_fingerprint']:
-                raise ValueError('Base cache changed')
-        (out/'chunks').mkdir(exist_ok=True)
-        (out/'state').mkdir(exist_ok=True)
-        codec, encoded = None, 0
-        sources = selected_sources(plan)
-        for position, source in enumerate(sources):
-            if file_stamp(source['path']) != source['file_stamp']:
-                raise ValueError(f'Source changed: {source["path"]}')
-            state_path = out/'state'/f'{source["stem"]}.json'
-            state = checked_json(state_path) if state_path.exists() else None
-            if state:
-                state.pop('fingerprint')
-                if state['job_fingerprint'] != plan['fingerprint'] or file_hash(source['path']) != state['provenance']['source_sha256']:
-                    raise ValueError('Source fingerprint or encoding state changed')
-                for record in state['chunks']:
-                    checked_chunk(out, record, plan['codec']['n_codebooks'])
-                if state['complete']:
-                    continue
-            waveform, provenance = preprocess_source(source['path'])
-            waveform, augmentation = augmentation_waveform(waveform, source, plan)
-            if file_stamp(source['path']) != source['file_stamp']:
-                raise ValueError('Source changed while decoding')
-            payload = {'job_fingerprint': plan['fingerprint'], 'provenance': provenance,
-                       'samples': waveform.size(-1), 'augmentation': augmentation}
-            if state and any(state.get(key) != value for key,value in payload.items()):
-                raise ValueError('Source preprocessing or augmentation differs on resume')
-            state = state or {**payload, 'chunks': [], 'complete': False}
-            total = math.ceil(waveform.size(-1)/plan['chunk_samples'])
-            if len(state['chunks']) > total:
-                raise ValueError('Chunk progress exceeds source duration')
-            for chunk in range(len(state['chunks']), total):
-                if codec is None:
-                    codec = Codec(plan['codec'], device=device, weights=weights)
-                start = chunk*plan['chunk_samples']
-                clip = waveform[:, start:start+plan['chunk_samples']]
-                codes = codec.encode(clip).cpu()
-                expected = (1, math.ceil(clip.size(-1)/320), plan['codec']['n_codebooks'])
-                if tuple(codes.shape) != expected or codes.dtype != torch.long or bool(((codes<0)|(codes>=1024)).any()):
-                    raise ValueError('Encoder returned invalid codes or duration')
-                path = out/'chunks'/f'{source["stem"]}_{chunk:06d}.npy'
-                atomic_array(path, codes[0].numpy().astype(np.int16))
-                state['chunks'].append({'file': path.relative_to(out).as_posix(),
-                    'sha256': file_hash(path), 'frames': codes.size(1)})
-                atomic_json(state_path, stamped(state))
-                encoded += 1
-                print(f'[{position+1}/{len(sources)}] {source["stem"]} chunk {chunk+1}/{total} saved', flush=True)
-                if stop_after_chunks is not None and encoded >= stop_after_chunks:
-                    return {'complete': False, 'chunks_encoded': encoded, 'resume': 'Rerun the same command'}
-            state['complete'] = True
-            atomic_json(state_path, stamped({k:v for k,v in state.items() if k != 'fingerprint'}))
-        if (out/'complete.json').exists():
-            complete = read_json(out/'complete.json')
-            if CodeStore(out/'manifest.json').fingerprint != complete['dataset_fingerprint']:
-                raise ValueError('Completed cache changed')
-            return complete
+            atomic_json(job, plan)
+        (out/'songs').mkdir(exist_ok=True)
+        todo = [s for s in plan['sources'] if done_record(out, s['stem']) is None]
+        print(f'{len(plan["sources"])-len(todo)}/{len(plan["sources"])} recordings already encoded; {len(todo)} to go',
+              flush=True)
+        codec = EncodecCodec(plan['codec'], device=device, weights=weights) if todo else None
+        started, encoded_seconds = time.perf_counter(), 0.
+        # Decoding/resampling/loudness runs ahead in worker threads (FFmpeg releases the GIL).
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = {}
+            for i, source in enumerate(todo):
+                for ahead in todo[i:i+workers*2]:
+                    if ahead['stem'] not in pending:
+                        pending[ahead['stem']] = pool.submit(preprocess, ahead['path'])
+                waveform, provenance = pending.pop(source['stem']).result()
+                provenance['source_sha256'] = file_hash(source['path'])
+                codes = encode_waveform(codec, waveform)
+                array_path = out/'songs'/f'{source["stem"]}.npy'
+                atomic_npy(array_path, codes)
+                atomic_json(out/'songs'/f'{source["stem"]}.json', {'sha256': file_hash(array_path),
+                            'frames': len(codes), 'provenance': provenance, 'job_fingerprint': plan['fingerprint']})
+                encoded_seconds += provenance['samples']/SAMPLE_RATE
+                elapsed = time.perf_counter()-started
+                remaining = (len(todo)-i-1)*elapsed/(i+1)
+                gain = provenance['loudness']['gain_db']
+                print(f'[{i+1}/{len(todo)}] {source["stem"]} {provenance["samples"]/SAMPLE_RATE/60:.1f} min '
+                      f'{gain:+.1f} dB{" capped" if provenance["capped"] else ""} | '
+                      f'{encoded_seconds/max(elapsed, 1e-6):.0f}x realtime | ~{remaining/60:.0f} min left', flush=True)
+                if stop_after and i+1 >= stop_after:
+                    for future in pending.values():
+                        future.cancel()
+                    return {'complete': False, 'encoded_this_run': i+1, 'resume': 'Rerun the same command'}
         return assemble(out, plan, weights)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--audio-dir', default='train_data')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--base-manifest', default='data/encodec_corpus/manifest.json',
+                        help='Existing EnCodec cache supplying the recording inventory')
     parser.add_argument('--out-dir', required=True)
-    parser.add_argument('--split-from', default='data/ar_manifest.json')
-    parser.add_argument('--codec-weights')
-    parser.add_argument('--codebooks', type=int, choices=(4,8), default=8)
-    parser.add_argument('--device', default='cpu')
-    parser.add_argument('--base-cache')
-    parser.add_argument('--augmentation', choices=('none','pitch-v1'), default='none')
-    parser.add_argument('--variant', type=int, default=1)
-    parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--plan-only', action='store_true')
-    parser.add_argument('--stop-after-chunks', type=int, help='Bound a correctness check; rerun to continue')
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--limit', type=int, help='Encode a small subset (smoke test); use its own --out-dir')
+    parser.add_argument('--workers', type=int, default=4, help='Audio decode threads')
+    parser.add_argument('--stop-after', type=int, help='Stop after N recordings this run (resume later)')
+    parser.add_argument('--plan-only', action='store_true', help='Print the split/family summary; encode nothing')
     args = parser.parse_args()
-    torch.set_num_threads(2)
-    weights = Path(args.codec_weights) if args.codec_weights else default_codec_weights()
-    plan = make_plan(args.audio_dir, args.split_from, weights=weights, device=args.device,
-                     codebooks=args.codebooks, base_cache=args.base_cache,
-                     augmentation=args.augmentation, variant=args.variant, seed=args.seed)
+    torch.set_num_threads(4)
+    if args.plan_only:
+        plan = make_plan(args.base_manifest, default_codec_weights(ENCODEC), args.device, args.limit)
+        counts = {k: sum(s['split'] == k for s in plan['sources']) for k in ('train', 'val', 'test')}
+        families = len({family_key(s['path']) for s in plan['sources']})
+        print(json.dumps({'recordings': len(plan['sources']), 'title_families': families, 'splits': counts,
+                          'fingerprint': plan['fingerprint']}, indent=2))
+        return
     try:
-        result = encode_corpus(plan, args.out_dir, weights=weights, device=args.device,
-                               plan_only=args.plan_only, stop_after_chunks=args.stop_after_chunks)
+        result = encode_corpus(args.base_manifest, args.out_dir, device=args.device, limit=args.limit,
+                               workers=args.workers, stop_after=args.stop_after)
     except KeyboardInterrupt:
-        print('\nStopped. Completed chunks are saved; rerun the same command to resume.', flush=True)
+        print('\nStopped. Finished recordings are saved; rerun the same command to resume.', flush=True)
         raise SystemExit(130)
     print(json.dumps(result, indent=2))
 

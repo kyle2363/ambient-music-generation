@@ -1,106 +1,74 @@
-# Resumable DAC-8 corpus encoding
+# EnCodec corpus v2 encoding
 
-Run from the project root using the independent `.venv-ar` interpreter. Encoding
-runs in the foreground and never launches training. Original-only encoding is the
-default. Coordinate machine availability before starting the corpus workload.
-
-```powershell
-.\.venv-ar\Scripts\python.exe -m src.ar.encode --audio-dir train_data --out-dir data/dac8_corpus --split-from data/ar_manifest.json --device cuda
-```
-
-Stop with **Ctrl+C**. To resume, run the **same command**. No `--resume` flag is
-needed. Each completed 30-second audio chunk is saved atomically with a hash and
-progress record. A stop during a chunk repeats only that unfinished chunk. A stop
-after chunk publication but before its journal record also safely repeats that
-uncommitted chunk. A partial cache never receives a trainable `manifest.json`.
-Final cache assembly is also repeatable if interrupted.
-
-Do not move/change source files, weights, encoder settings, device, or the encoder
-implementation during the job. Resume validates them and checks saved chunk
-hashes. Restarting may re-decode the current recording and check completed data;
-it does not re-encode committed chunks. Two writers cannot share the same output.
-Transient Windows file locks receive bounded retries without deleting old state.
-
-The plan-only audit for this corpus found **2,833 recordings**, grouped into
-2,539 training, 143 validation and 129 test source identities. Original recording
-assignments are carried over. Old augmented aliases inherit their original's
-assignment, resolving 526 old conflicts without rewriting old artifacts. Missing
-sources, unknown recordings, ambiguous original assignments and cross-split exact
-duplicates fail explicitly. The old run's leaked validation remains a limitation
-of comparisons against that run.
-
-For a no-GPU inventory audit, append `--plan-only` to the launch command. This
-writes/validates the frozen plan and performs no audio encoding. The current
-`data/dac8_corpus/` contains only that plan and a lock file; corpus encoding has
-not been launched by implementation or tests.
-
-During encoding, `chunks/` and `state/` contain resumable work. On completion:
-
-- `cache.bin` / `cache.index.json`: contiguous int16 DAC-8 codes and provenance.
-- `manifest.json`: trainer input, with audited splits and fingerprints.
-- `complete.json`: completion status and source/duration/split summary.
-- `job.json`: frozen source inventory, settings, weights and implementation hash.
-
-Keep the chunks/state until the encode and listening review are accepted. They
-allow interrupted final assembly to be repeated. Original-only codes are estimated
-at about 484 MiB; allow at least 2 GiB free for shards, assembly and metadata, in
-addition to the source recordings. The short benchmark projects roughly 2–3 hours
-for the original corpus under similar machine load.
-
-## Add augmentation later
-
-After the original cache completes, this optional command creates a **separate**
-cache containing the originals plus one deterministic pitch-shift variant per
-training recording. Validation/test receive no augmentation. It resumes with the
-same command, independently of the original job.
+Run from the project root with the independent `.venv-ar` interpreter. Encoding
+runs in the foreground and never launches training. Coordinate machine
+availability first (GPU ~3 GB, several CPU decode threads).
 
 ```powershell
-.\.venv-ar\Scripts\python.exe -m src.ar.encode --base-cache data/dac8_corpus --out-dir data/dac8_corpus_pitch1 --augmentation pitch-v1 --variant 1 --device cuda
+.\.venv-ar\Scripts\python.exe -m src.ar.encode --out-dir data/encodec_corpus_v2 --device cuda
+# or double-click Encode_EnCodec.cmd
 ```
 
-`pitch-v1` chooses a reproducible shift in [-2,+2] semitones using source identity,
-variant number and seed, preserves duration, peak-normalizes to 0.99, and encodes
-from the **original waveform**, rather than from decoded DAC audio. It is an
-explicit optional recipe; it does not reuse the old pitch/stretch/EQ pipeline.
-The original cache and its manifest are unchanged. For a different variant, use a
-new output directory and `--variant 2`, still pointing at the original-only cache.
-Each such output contains the originals plus the requested variant; these jobs
-do not chain or automatically accumulate earlier variants.
+Stop with **Ctrl+C**; rerun the **same command** to resume. Each finished
+recording is written atomically (`songs/<stem>.npy` + hash record) and is never
+re-encoded. Sources, settings, codec weights and device are fingerprinted in
+`job.json`; a changed setup refuses to resume into the same directory. Only one
+writer may use an output directory. `manifest.json` (the trainer input) appears
+only after every recording is done.
 
-The reader samples original/augmented alternatives deterministically within a
-training source identity. Held-out crops always use originals. Adding augmentation
-changes the dataset fingerprint, so a running trainer cannot silently resume
-against the augmented dataset. Select that dataset explicitly for a new run.
+`--plan-only` prints recordings, title families and split counts without encoding.
+`--limit N --out-dir <new dir>` encodes a bounded subset that keeps all three
+splits (the smoke check used 8 recordings: ~100× realtime). `--stop-after N`
+ends a run after N recordings.
 
-## Recordings added after the encode started
+## Inventory
 
-Keep the completed cache intact and build a separate expanded dataset:
+The recording list, artist labels and exact-duplicate groups come from the
+existing v1 cache (`--base-manifest`, default `data/encodec_corpus/manifest.json`).
+Keep `data/encodec_corpus` until v2 is complete; v1 is also what the first run's
+checkpoints were trained on. 2,872 recordings in about 2,400 title families.
 
-```powershell
-.\.venv-ar\Scripts\python.exe -m src.ar.extend_cache --base-cache data/dac8_corpus --audio-dir train_data --out-dir data/dac8_corpus_expanded --device cuda
-```
+## Per-recording processing
 
-The extension inventories newly added audio paths, verifies that all original
-recordings are present and unchanged, and reuses the original committed arrays
-via hard links (or copies if links are unavailable). It clones progress journals
-under a new job fingerprint, then uses the unchanged encoder to process only new
-recordings. The completed base cache and frozen encoder implementation are not
-rewritten. Existing source splits remain fixed. Exact file duplicates inherit the
-existing source identity/split; other additions receive reproducible 90/5/5 hash
-assignments based on seed and content hash. Conflicting exact-code duplicates
-fail manifest preparation for explicit review.
+1. Decode (soundfile, or FFmpeg for AAC/Opus), mix channels to mono, resample to 32 kHz.
+2. Trim leading/trailing audio quieter than 40 dB below the recording's peak
+   (`librosa.effects.trim`); recordings under 2 s after trimming fail.
+3. Keep only the **first 20 minutes** of what remains (`capped` is recorded).
+4. Measure integrated loudness (ITU-R BS.1770 via `pyloudnorm`) and apply gain to
+   reach **-16 LUFS**, at most +30 dB. If the 4×-oversampled true peak would
+   exceed **-1 dBTP**, lower the gain until it does not. Gain only: no limiter or
+   compression, so very dynamic tracks end below -16 LUFS. Material too quiet for
+   the loudness gate falls back to peak scaling to -1 dBFS (bounded by +30 dB).
+5. Encode in 30-second chunks (float32, TF32 off, deterministic kernels).
 
-Rerun the same extension command after stopping to resume. Add `--plan-only` for
-an inventory/count audit without encoding. If additional recordings arrive after
-an extension starts, finish that frozen extension first, then extend its completed
-output into another new directory. The expanded `manifest.json` is a new dataset
-fingerprint and must be selected explicitly for training. It is also usable as
-the base for a later augmentation job.
+Each `songs/<stem>.json` records source hash, loader, trim bounds, samples before
+and after the cap, measured loudness, applied gain and method
+(`lufs`, `lufs_peak_limited`, `peak_fallback`, ...).
 
-Extension verification uses up to 24 workers to hash original sources and check
-reused chunks in parallel. For caches up to 2 GiB of code arrays, verified arrays
-are retained read-only in RAM through encoding/assembly. Cached reads are guarded
-by the recorded hash, chunk shape and file size/mtime; changed files fall back to
-full verification. This accelerates file handling without changing the frozen
-audio encoder or its numerical settings. Completed copy journals are reused on
-resume, and the core reader still rejects corrupted chunks.
+Decoded 30-second excerpts of the smoke subset measured about -17 to -23 LUFS
+(intros are quieter than whole tracks) with peaks at or below -0.8 dBFS.
+
+## Splits: song families
+
+Splits are redrawn 90/5/5 over families rather than recordings. A family key is
+the file name lower-cased with the bitrate tag, the `Artist - ` prefix and any
+variant annotation removed (slowed, reverb, sped up, speed, pitched, nightcore,
+loop, hour, extended, version, edit, remix, remaster, reprise, 8d, bass boosted;
+bracketed or trailing). Recordings with equal keys, and exact duplicates from the
+inventory, are unioned. Families are ordered by `sha256(seed:root)` (seed 42) and
+filled by count. Unrelated songs that share a generic title ("memories") end up in
+one family; that only keeps them in the same split.
+
+Consequences: all versions of a song are in one split (v1 had e.g. a slowed
+upload of a training song in test), and validation/test numbers are not directly
+comparable with the first run's.
+
+## Outputs
+
+- `cache.bin` / `cache.index.json`: contiguous int16 codes with per-song provenance.
+- `manifest.json`: trainer input with audited splits and fingerprints.
+- `complete.json`: recordings, capped count, hours, split sizes.
+- `job.json`: frozen plan (sources, splits, settings, weights hash).
+- `songs/`: per-recording arrays and records (keep until the corpus is accepted).
+
+Expected size: ~133 hours of audio (v1: ~181 h), ~190 MB of codes.

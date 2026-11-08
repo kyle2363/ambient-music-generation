@@ -1,5 +1,6 @@
 @echo off
-rem Encode the corpus with EnCodec-32k. Ctrl+C to stop; run again to resume.
+rem Encode corpus v2 with EnCodec-32k (loudness-normalized, 20-minute cap, song-family splits).
+rem Ctrl+C to stop; run again to resume. Never starts training.
 cd /d "%~dp0"
-".venv-ar\Scripts\python.exe" -m src.ar.encode_encodec --out-dir data/encodec_corpus --device cuda
+".venv-ar\Scripts\python.exe" -m src.ar.encode --out-dir data/encodec_corpus_v2 --device cuda
 pause

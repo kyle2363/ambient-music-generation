@@ -1,6 +1,17 @@
 {
-  "model": {"d_model": 128, "n_layers": 4, "n_heads": 4, "n_kv_heads": 2, "ff_hidden": 512, "dropout": 0, "max_seq_len": 512},
-  "manifest": "data/ar_manifest.json",
+  "model": {
+    "n_codebooks": 4,
+    "vocab_size": 2048,
+    "frame_rate": 50,
+    "d_model": 128,
+    "n_layers": 4,
+    "n_heads": 4,
+    "n_kv_heads": 2,
+    "ff_hidden": 512,
+    "dropout": 0,
+    "max_seq_len": 512
+  },
+  "manifest": "data/encodec_corpus/manifest.json",
   "out_dir": "runs/ar_overfit_eight",
   "seconds": 4,
   "batch_size": 8,
@@ -19,5 +30,5 @@
   "prompt_sample_count": 0,
   "prompt_seconds": 2,
   "fixed_train_groups": 8,
-  "fixed_start_frame": 750
+  "fixed_start_frame": 500
 }

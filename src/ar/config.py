@@ -51,7 +51,7 @@ def check_model_codec(model: ModelConfig, codec: dict | None = None):
 @dataclass(frozen=True)
 class TrainConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
-    manifest: str = 'data/ar_manifest.json'
+    manifest: str = 'data/encodec_corpus_v2/manifest.json'
     out_dir: str = 'runs/ar_base'
     seconds: float = 20.0
     batch_size: int = 4
