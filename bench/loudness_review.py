@@ -122,8 +122,8 @@ def export(out, seconds=20.):
 def page(cards, summary):
     items = ''.join(f'''<article><h2>{html.escape(Path(c["path"]).name)}</h2>
 <p class="why">{html.escape(c["why"])} · <b>{c["gain_db"]:+.1f} dB</b> · before {c["lufs_before"]} LUFS · peak after {c["peak_after_dbfs"]} dBFS · excerpt at {c["start_seconds"]} s</p>
-<div class="pair"><label>Before (original level)<audio controls preload="none" src="{c["before"]}"></audio></label>
-<label>After (as it would be encoded)<audio controls preload="none" src="{c["after"]}"></audio></label></div></article>''' for c in cards)
+<div class="pair"><label>Before (original level)<audio controls preload="metadata" src="{c["before"]}"></audio></label>
+<label>After (as it would be encoded)<audio controls preload="metadata" src="{c["after"]}"></audio></label></div></article>''' for c in cards)
     s = summary
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Loudness review</title><style>
