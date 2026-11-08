@@ -46,7 +46,8 @@
   readiness). Rerunning the same src.ar.encode command resumes per-recording
   atomic outputs with plan fingerprint and array hash checks. No automatic
   training follows. Corpus v2 (data/encodec_corpus_v2): 40 dB edge trim, first
-  20 minutes, -16 LUFS integrated with a -1 dBTP gain-only ceiling, splits over
+  20 minutes, boost-only gain toward -16 LUFS (never turned down, -1 dBTP
+  ceiling, max +30 dB, no limiter), splits over
   song families (title with artist/bitrate/variant annotations removed, unioned
   with exact duplicates; unknown exact duplicates are reconciled at assembly).
   Inventory = data/encodec_corpus plus files in train_data it lacks; unreadable

@@ -70,14 +70,24 @@ def test_quiet_audio_is_raised_to_target():
     assert 20*math.log10(true_peak(out)) <= encode.TRUE_PEAK_DBTP + 1e-3
 
 
-def test_peaky_audio_is_turned_down_to_the_true_peak_ceiling_not_limited():
+def test_peaky_quiet_audio_is_raised_only_to_the_true_peak_ceiling():
     x = tone(6, .02)
-    x[0, SAMPLE_RATE*3:SAMPLE_RATE*3+40] = .9                         # sparse transient
+    x[0, SAMPLE_RATE*3:SAMPLE_RATE*3+40] = .3                         # sparse transient
     out, stats = normalize_loudness(x)
-    assert stats['method'] == 'lufs_peak_limited'
+    assert stats['method'] == 'lufs_peak_limited' and stats['gain_db'] > 0
     assert abs(20*math.log10(true_peak(out)) - encode.TRUE_PEAK_DBTP) < 1e-3
-    assert lufs(out) < encode.TARGET_LUFS                              # quieter than target, never compressed
-    assert torch.allclose(out/out.abs().max(), x/x.abs().max(), atol=1e-6)   # pure gain
+    assert lufs(x) < lufs(out) < encode.TARGET_LUFS                    # louder, but short of target
+    assert torch.allclose(out/out.abs().max(), x/x.abs().max(), atol=1e-6)   # pure gain, no limiter
+
+
+@pytest.mark.parametrize('amplitude,spike', [(.5, None), (.02, .95)])
+def test_loud_or_already_peaking_audio_is_never_turned_down(amplitude, spike):
+    x = tone(6, amplitude)                                             # .5 is louder than -16 LUFS
+    if spike:
+        x[0, SAMPLE_RATE*3:SAMPLE_RATE*3+40] = spike                   # quiet, but no peak headroom
+    out, stats = normalize_loudness(x)
+    assert stats['gain_db'] == 0 and stats['method'].endswith('_unchanged')
+    assert torch.equal(out, x)
 
 
 def test_silence_uses_bounded_fallback():

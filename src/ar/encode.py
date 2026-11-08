@@ -10,9 +10,10 @@ is decoded, mixed to mono, resampled to 32 kHz and 40 dB edge-trimmed, then:
 
 * capped to its first MAX_MINUTES minutes (hour-long loops and mixes no longer
   dominate duration-weighted sampling);
-* loudness-normalized to TARGET_LUFS integrated (ITU-R BS.1770), turned down
-  further if needed so the 4x-oversampled true peak stays at or below
-  TRUE_PEAK_DBTP. No limiter or compression is applied;
+* raised toward TARGET_LUFS integrated (ITU-R BS.1770) if quieter, by at most
+  MAX_GAIN_DB and only as far as the 4x-oversampled true peak stays at or below
+  TRUE_PEAK_DBTP. Boost-only: nothing is ever turned down, and no limiter or
+  compression is applied;
 * encoded in 30-second chunks.
 
 Splits are redrawn 90/5/5 over *song families*: an original and its slowed,
@@ -57,7 +58,7 @@ SPLIT_SEED = 42
 SETTINGS = {'mono': 'channel_mean', 'sample_rate': SAMPLE_RATE,
             'trim': {'top_db': 40, 'frame_length': 2048, 'hop_length': 512},
             'max_seconds_after_trim': MAX_MINUTES*60,
-            'normalization': {'method': 'bs1770_integrated', 'target_lufs': TARGET_LUFS,
+            'normalization': {'method': 'bs1770_integrated_boost_only', 'target_lufs': TARGET_LUFS,
                               'true_peak_dbtp': TRUE_PEAK_DBTP, 'true_peak_oversample': 4,
                               'max_gain_db': MAX_GAIN_DB, 'limiter': None},
             'chunk_seconds': CHUNK_SECONDS, 'bandwidth_kbps': 2.2, 'precision': 'float32_no_tf32',
@@ -137,8 +138,10 @@ def true_peak(waveform, oversample=4, block_seconds=60):
 
 
 def normalize_loudness(waveform):
-    """-> (waveform, stats). Integrated-loudness gain, then turned down if the true peak
-    would exceed the ceiling. Near-silent/ungated material falls back to peak scaling."""
+    """-> (waveform, stats). Boost-only: a recording quieter than the target is raised
+    toward it, as far as the true-peak ceiling and MAX_GAIN_DB allow; a recording at
+    or above the target, or already at the ceiling, is left exactly as it is (never
+    turned down). Near-silent/ungated material falls back to raising its peak."""
     import pyloudnorm
     measured = float(pyloudnorm.Meter(SAMPLE_RATE).integrated_loudness(waveform[0].double().numpy()))
     if math.isfinite(measured):
@@ -147,12 +150,14 @@ def normalize_loudness(waveform):
     else:
         gain_db = min(-20*math.log10(max(float(waveform.abs().max()), 1e-9)) + TRUE_PEAK_DBTP, MAX_GAIN_DB)
         method = 'peak_fallback'
-    scaled = waveform*10**(gain_db/20)
-    peak_db = 20*math.log10(max(true_peak(scaled), 1e-12))
-    if peak_db > TRUE_PEAK_DBTP:
-        gain_db -= peak_db - TRUE_PEAK_DBTP
-        scaled = waveform*10**(gain_db/20)
-        method += '_peak_limited'
+    if gain_db > 0:
+        peak_db = 20*math.log10(max(true_peak(waveform*10**(gain_db/20)), 1e-12))
+        if peak_db > TRUE_PEAK_DBTP:
+            gain_db -= peak_db - TRUE_PEAK_DBTP
+            method += '_peak_limited'
+    if gain_db <= 0:
+        gain_db, method = 0., method + '_unchanged'
+    scaled = waveform*10**(gain_db/20) if gain_db else waveform
     return scaled.contiguous(), {'loudness_lufs_before': round(measured, 2) if math.isfinite(measured) else None,
                                  'gain_db': round(gain_db, 2), 'method': method}
 

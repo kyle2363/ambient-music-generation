@@ -34,9 +34,11 @@ as of 2026-11-08), into `data/encodec_corpus_v2`. Unreadable or too-short files
 are skipped and listed in `complete.json`. **To add songs later**, put them in
 `train_data` and rerun `Encode_EnCodec.cmd`: only new files are encoded and
 existing songs keep their split. Per recording: mono, 32 kHz, 40 dB edge
-trim, **first 20 minutes only**, then **-16 LUFS integrated loudness** with a
-**-1 dBTP** (4× oversampled) ceiling. Gain only: no limiter or compression, so a
-peaky track ends up quieter than -16 LUFS rather than squashed.
+trim, **first 20 minutes only**, then a **boost-only** loudness step: quieter
+tracks are raised toward **-16 LUFS** (at most +30 dB, never past a **-1 dBTP**
+true peak); nothing is turned down, limited or compressed.
+`python -m bench.loudness_review measure|export` reviews the gains with
+before/after excerpts.
 
 Splits are redrawn 90/5/5 over **song families**. An original and its slowed,
 reverb, sped-up, pitched, remix, extended or loop uploads share one family (the

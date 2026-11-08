@@ -60,11 +60,15 @@ assembly and moved to the split of their smallest stem (`duplicate_split_moves`)
 2. Trim leading/trailing audio quieter than 40 dB below the recording's peak
    (`librosa.effects.trim`); recordings under 2 s after trimming fail.
 3. Keep only the **first 20 minutes** of what remains (`capped` is recorded).
-4. Measure integrated loudness (ITU-R BS.1770 via `pyloudnorm`) and apply gain to
-   reach **-16 LUFS**, at most +30 dB. If the 4×-oversampled true peak would
-   exceed **-1 dBTP**, lower the gain until it does not. Gain only: no limiter or
-   compression, so very dynamic tracks end below -16 LUFS. Material too quiet for
-   the loudness gate falls back to peak scaling to -1 dBFS (bounded by +30 dB).
+4. **Boost-only loudness.** Measure integrated loudness (ITU-R BS.1770 via
+   `pyloudnorm`). A recording quieter than **-16 LUFS** is raised toward it, by at
+   most +30 dB and only as far as its 4×-oversampled true peak stays at or below
+   **-1 dBTP**. A recording at or above -16 LUFS, or with no peak headroom, is left
+   exactly as it is (`method` ends in `_unchanged`): nothing is ever turned down,
+   and there is no limiter or compression. Material too quiet for the loudness gate
+   falls back to raising its peak to -1 dBFS (bounded by +30 dB).
+   `python -m bench.loudness_review measure|export` lists every recording's gain
+   and writes before/after excerpts to judge the boost limit.
 5. Encode in 30-second chunks (float32, TF32 off, deterministic kernels).
 
 Each `songs/<stem>.json` records source hash, loader, trim bounds, samples before
