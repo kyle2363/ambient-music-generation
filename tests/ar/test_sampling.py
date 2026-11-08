@@ -1,5 +1,6 @@
 import pytest
 import torch
+from dataclasses import replace
 
 from src.ar.model import AudioAR
 from src.ar.pattern import delayed_pattern
@@ -10,7 +11,7 @@ from src.ar.sampling import choose, sample_codes, validate_sampling
 def test_prompt_and_cache_equivalence(tiny_config, prompt_frames):
     torch.manual_seed(4)
     model = AudioAR(tiny_config).eval()
-    prompt = torch.randint(0, 1024, (1, prompt_frames, 4))
+    prompt = torch.randint(0, 1024, (1, prompt_frames, tiny_config.n_codebooks))
     cached = sample_codes(model, 7, prompt=prompt, temperature=0, use_cache=True)
     full = sample_codes(model, 7, prompt=prompt, temperature=0, use_cache=False)
     assert torch.equal(cached, full)
@@ -20,7 +21,7 @@ def test_prompt_and_cache_equivalence(tiny_config, prompt_frames):
 
 def test_exact_delayed_inputs_and_first_code_not_fixed(tiny_config, monkeypatch):
     model = AudioAR(tiny_config).eval()
-    reference = torch.randint(0, 1024, (1, 4, 4))
+    reference = torch.randint(0, 1024, (1, 4, tiny_config.n_codebooks))
     reference[:, 0, 0] = 17
     seen = []
     forward = model.forward
@@ -66,3 +67,12 @@ def test_invalid_prompt_and_frames(tiny_config):
         sample_codes(model, 4, prompt=torch.ones(1, 5, 4, dtype=torch.long))
     with pytest.raises(ValueError):
         sample_codes(model, 4, prompt=torch.full((1, 2, 4), 1024, dtype=torch.long))
+
+
+def test_two_second_prompt_delayed_boundary(tiny_config):
+    model = AudioAR(replace(tiny_config, max_seq_len=200)).eval()
+    prompt = torch.randint(0, 1024, (1, 150, tiny_config.n_codebooks))
+    cached = sample_codes(model, 154, prompt=prompt, temperature=0)
+    full = sample_codes(model, 154, prompt=prompt, temperature=0, use_cache=False)
+    assert torch.equal(cached, full)
+    assert torch.equal(cached[:, :150], prompt)

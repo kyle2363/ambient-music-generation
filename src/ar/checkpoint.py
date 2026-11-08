@@ -81,17 +81,19 @@ def read_checkpoint(path, *, dataset_fingerprint=None):
         raise ValueError('Checkpoint belongs to a different dataset or split')
     if payload['sampler'].get('next_microstep') != payload['microstep'] or payload['scheduler'].get('completed_updates') != payload['step']:
         raise ValueError('Checkpoint sampling/schedule counters disagree')
+    from .data import validate_codec_metadata
+    k = validate_codec_metadata(payload['codec'])
+    from .config import check_model_codec
+    config = ModelConfig(**payload['model_config'])
+    if config.n_codebooks != k:
+        raise ValueError('Checkpoint model and codec disagree')
+    check_model_codec(config, {'model': 'dac_24khz_8kbps_0.0.4', **payload['codec']})
     return payload
 
 
 def load_model(path, *, device='cpu', dataset_fingerprint=None):
-    from .data import CODEC
     payload = read_checkpoint(path, dataset_fingerprint=dataset_fingerprint)
-    if any(payload['codec'].get(k) != v for k, v in CODEC.items()):
-        raise ValueError('Checkpoint codec does not match the supported DAC codec')
     config = ModelConfig(**payload['model_config'])
-    if config.n_codebooks != 4 or config.vocab_size != 1024:
-        raise ValueError('Checkpoint model and codec disagree')
     model = AudioAR(config)
     model.load_state_dict(payload['model'], strict=True)
     return model.to(device).eval(), payload

@@ -17,14 +17,17 @@
 
 - src/ar/ is the unconditional delayed-parallel AR runtime. Legacy flat AR, AE,
   and diffusion remain unchanged. New module commands are src.ar.data,
-  src.ar.review_codec, src.ar.train, src.ar.generate, src.ar.evaluate, src.ar.gui.
-- Frozen DAC: 24 kHz mono, hop 320, 75 frames/sec, four 1024-entry codebooks.
+  src.ar.review_codec, src.ar.encode, src.ar.train, src.ar.generate, src.ar.evaluate, src.ar.gui.
+- Frozen codecs (registry in src/ar/codecs.py): DAC 24 kHz/hop 320/75 Hz with two,
+  four or eight 1024-entry books, or EnCodec-32k (active direction since 2026-11-07):
+  32 kHz/hop 640/50 Hz, four 2048-entry books.
 - Raw codes [B,T,K]. Pattern Q[B,T+K,K]: row zero all special, code (t,k) is at
   row 1+t+k. Input Q[:,:-1], target Q[:,1:], coordinate-derived validity mask.
-- Input-only BOS/PAD is 1024; output heads have 1024 classes. Never sample a
+- Input-only BOS/PAD equals the codec vocab size (1024 DAC, 2048 EnCodec); output
+  heads have exactly vocab-size classes. Never sample a
   special token, clamp invalid codes, seed frame zero with arbitrary code 512, or
   feed invented tokens into structural padding slots.
-- Four independent embeddings/heads, pre-RMSNorm/RoPE/SwiGLU. Main model: width
+- Independent embeddings/heads per codebook, pre-RMSNorm/RoPE/SwiGLU. Main model: width
   512, 12 layers, eight query/four KV heads, FF hidden width 1536.
 - Shared forward is the only predictor for training, validation, and sampling.
   Preserve cached/noncached greedy equivalence, causal cached chunks, and every
@@ -37,6 +40,11 @@
   repeated source-stem variants form one identity before 90/5/5 splitting.
   No loudness-biased sampling. Deterministic source descriptors depend on seed,
   completed microstep, and batch slot.
+- Corpus encoding is explicit and foreground-only. Rerunning the same
+  src.ar.encode command resumes atomic 30-second chunks with strict input,
+  codec, implementation and chunk hash checks. No automatic training follows.
+  Later augmentation writes a separate cache; variants share source identity
+  and split, are sampled only for training, and never augment validation/test.
 - Validation windows stay fixed. Test data is not used by training or selection.
   Near-duplicate audio with different IDs and codes remains a known limitation.
 - Checkpoint v2 uses plain dictionaries/tensors and weights_only=True, strict

@@ -71,6 +71,7 @@ def evaluate(model, store, descriptors, frames, *, batch_size=4, bf16=False, uni
                   'windows': len(descriptors)}
         if unigram is not None:
             result['unigram_ce'] = float((base_ce/total_count).mean())
+            result['per_codebook_unigram_ce'] = (base_ce/total_count).tolist()
         return result
     finally:
         model.train(was_training)
@@ -78,12 +79,13 @@ def evaluate(model, store, descriptors, frames, *, batch_size=4, bf16=False, uni
 
 def train_unigram(store):
     import numpy as np
-    counts = np.ones((4, 1024), dtype=np.float64)  # Laplace smoothing, train only.
+    counts = np.ones((store.n_codebooks, store.vocab_size), dtype=np.float64)  # Laplace smoothing, train only.
     for group_id in store.manifest['splits']['train']:
         group = store.groups[group_id]
-        codes = store.array[group['offset']:group['offset']+group['frames']]
-        for cb in range(4):
-            counts[cb] += np.bincount(codes[:, cb], minlength=1024)
+        for member in [group, *group.get('variants', [])]:
+            codes = store.array[member['offset']:member['offset']+member['frames']]
+            for cb in range(store.n_codebooks):
+                counts[cb] += np.bincount(codes[:, cb], minlength=store.vocab_size)
     return torch.from_numpy(counts/counts.sum(-1, keepdims=True))
 
 
@@ -98,13 +100,14 @@ def append_metrics(path, *, kind, run_id, step, valid_tokens=0, train=None, vali
 
 
 def export_samples(model, store, config, step, device):
-    from .audio import Codec, audio_summary, code_summary, write_wav
+    from .audio import audio_summary, code_summary
+    from .codecs import make_codec, write_wav
     from .sampling import sample_codes
-    frames = math.ceil(config.seconds*75)
+    frames = math.ceil(config.seconds*store.frame_rate)
     descriptors = store.evaluation_descriptors('val', frames)
     directory = Path(config.out_dir)/'samples'/f'step_{step:06d}'
     directory.mkdir(parents=True, exist_ok=True)
-    codec = Codec(store.manifest['codec'], device=device)
+    codec = make_codec(store.manifest['codec'], device=device)
     report = []
     for kind, count in (('unconditional', config.sample_count), ('continuation', config.prompt_sample_count)):
         for i in range(count):
@@ -113,14 +116,15 @@ def export_samples(model, store, config, step, device):
             if kind == 'continuation':
                 descriptor = descriptors[i % len(descriptors)]
                 ref, lengths = store.batch([descriptor], frames)
-                prompt_frames = min(int(config.prompt_seconds*75), int(lengths[0]))
+                prompt_frames = min(int(config.prompt_seconds*store.frame_rate), int(lengths[0]))
                 prompt = ref[:, :prompt_frames].to(device)
             codes = sample_codes(model, frames, prompt=prompt, seed=config.seed+i)
-            audio = codec.decode(codes, samples=round(config.seconds*24000))
+            audio = codec.decode(codes, samples=round(config.seconds*codec.sample_rate))
             filename = f'{kind}_{i:02d}.wav'
-            write_wav(directory/filename, audio)
+            write_wav(directory/filename, audio, codec.sample_rate)
             report.append({'file': filename, 'seed': config.seed+i, 'prompt': descriptor,
-                           'audio': audio_summary(audio), 'codebooks': code_summary(codes)})
+                           'audio': audio_summary(audio), 'codebooks': code_summary(codes),
+                           'generated_codebooks': code_summary(codes[:, prompt.size(1) if prompt is not None else 0:])})
     atomic_json(directory/'report.json', report)
     del codec
 
@@ -144,7 +148,11 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
     torch.manual_seed(config.seed)
     random.seed(config.seed)
     store = CodeStore(config.manifest)
-    frames = math.ceil(config.seconds*75)
+    if config.model.n_codebooks != store.n_codebooks:
+        raise ValueError('Training model and cache codebook counts disagree')
+    from .config import check_model_codec
+    check_model_codec(config.model, store.manifest['codec'])
+    frames = math.ceil(config.seconds*store.frame_rate)
     out = Path(config.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if not resume and (out/'last.pt').exists():
@@ -155,7 +163,13 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
     candidates, run_id = [], uuid.uuid4().hex[:12]
     if resume:
         model, checkpoint = load_model(resume, device=device, dataset_fingerprint=store.fingerprint)
+        if checkpoint['codec'] != store.manifest['codec']:
+            raise ValueError('Checkpoint and cache codec metadata disagree')
         saved_config, requested = checkpoint['train_config'].copy(), config.to_dict()
+        # Normalize older saved model dicts (e.g. no frame_rate key) to current defaults.
+        from dataclasses import asdict
+        from .config import ModelConfig
+        saved_config['model'] = asdict(ModelConfig(**saved_config['model']))
         saved_config.pop('out_dir', None)
         requested.pop('out_dir', None)
         # Audio monitoring does not change weights, the data schedule, or loss.
@@ -203,13 +217,13 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
             lr = learning_rate(step, config)
             for group in optimizer.param_groups:
                 group['lr'] = lr
-            ce_sums = torch.zeros(4, device=device)
+            ce_sums = torch.zeros(config.model.n_codebooks, device=device)
             correct_sums, count_sums = torch.zeros_like(ce_sums), torch.zeros_like(ce_sums)
             batch_sources = []
             for _ in range(config.grad_accum):
                 descriptors = store.training_descriptors(seed=config.seed, microstep=microstep,
                     batch_size=config.batch_size, frames=frames, fixed_groups=config.fixed_train_groups,
-                    fixed_start=config.fixed_start_frame)
+                    fixed_start=config.fixed_start_frame, by_duration=config.sample_by_duration)
                 codes, lengths = store.batch(descriptors, frames)
                 codes, lengths = codes.to(device), lengths.to(device)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=config.bf16 and device.type == 'cuda'):
@@ -259,7 +273,8 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
                         save(out/'best.pt')
                 print(f'validation step {step}: CE={validation["ce"]:.4f}', flush=True)
             if step % config.save_every == 0:
-                save(out/f'step_{step:06d}.pt')
+                if step % (config.snapshot_every or config.save_every) == 0:
+                    save(out/f'step_{step:06d}.pt')
                 save(out/'last.pt')
             if config.sample_every and step % config.sample_every == 0 and (config.sample_count or config.prompt_sample_count):
                 sample_started = time.perf_counter()

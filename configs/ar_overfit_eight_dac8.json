@@ -1,0 +1,23 @@
+{
+  "model": {"n_codebooks": 8, "d_model": 128, "n_layers": 4, "n_heads": 4, "n_kv_heads": 2, "ff_hidden": 512, "dropout": 0, "max_seq_len": 512},
+  "manifest": "data/dac8_small_fp32/manifest.json",
+  "out_dir": "runs/ar_overfit_eight_dac8",
+  "seconds": 4,
+  "batch_size": 8,
+  "grad_accum": 1,
+  "max_steps": 3000,
+  "warmup_steps": 0,
+  "lr": 0.001,
+  "min_lr": 0.001,
+  "weight_decay": 0,
+  "bf16": false,
+  "eval_every": 3000,
+  "save_every": 500,
+  "eval_windows": 1,
+  "sample_every": 0,
+  "sample_count": 0,
+  "prompt_sample_count": 0,
+  "prompt_seconds": 2,
+  "fixed_train_groups": 8,
+  "fixed_start_frame": 0
+}

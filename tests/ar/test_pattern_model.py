@@ -9,7 +9,7 @@ from src.ar.pattern import delayed_pattern, masked_metrics, revert_pattern
 from src.ar.train import predict_batch
 
 
-@pytest.mark.parametrize('frames,codebooks', [(1, 1), (1, 4), (7, 1), (7, 4)])
+@pytest.mark.parametrize('frames,codebooks', [(1, 1), (1, 4), (7, 1), (7, 4), (1, 8), (7, 8)])
 def test_pattern_roundtrip_and_counts(frames, codebooks):
     codes = torch.randint(0, 1024, (2, frames, codebooks))
     sequence, valid = delayed_pattern(codes)
@@ -52,7 +52,7 @@ def test_invalid_training_lengths(lengths):
 def test_causal_and_cached_chunks(tiny_config):
     torch.manual_seed(1)
     model = AudioAR(tiny_config).eval()
-    x = torch.randint(0, 1025, (2, 12, 4))
+    x = torch.randint(0, 1025, (2, 12, tiny_config.n_codebooks))
     with torch.no_grad():
         full = model(x)
         changed = x.clone()
@@ -72,7 +72,7 @@ def test_causal_and_cached_chunks(tiny_config):
 
 def test_training_validation_same_predictor(tiny_config):
     model = AudioAR(tiny_config).eval()
-    codes = torch.randint(0, 1024, (2, 8, 4))
+    codes = torch.randint(0, 1024, (2, 8, tiny_config.n_codebooks))
     lengths = torch.tensor([4, 8])
     seq, mask = delayed_pattern(codes, lengths)
     expected = masked_metrics(model(seq[:, :-1]), seq[:, 1:], mask[:, 1:])
@@ -83,14 +83,14 @@ def test_training_validation_same_predictor(tiny_config):
 
 def test_codebooks_have_distinct_embeddings(tiny_config):
     model = AudioAR(tiny_config).eval()
-    x = torch.tensor([[[1, 2, 3, 4]]])
+    x = torch.arange(tiny_config.n_codebooks).view(1, 1, -1)
     assert not torch.equal(model(x), model(x.flip(-1)))
 
 
 def test_context_and_invalid_geometry(tiny_config):
     model = AudioAR(replace(tiny_config, max_seq_len=4))
     with pytest.raises(ValueError, match='context'):
-        model(torch.ones(1, 5, 4, dtype=torch.long))
+        model(torch.ones(1, 5, tiny_config.n_codebooks, dtype=torch.long))
     with pytest.raises(ValueError):
         ModelConfig(d_model=31)
     with pytest.raises(ValueError):
@@ -99,7 +99,7 @@ def test_context_and_invalid_geometry(tiny_config):
 
 def test_bfloat16_autocast_keeps_loss_and_gradients_finite(tiny_config):
     model = AudioAR(tiny_config)
-    codes = torch.randint(0, 1024, (2, 8, 4))
+    codes = torch.randint(0, 1024, (2, 8, tiny_config.n_codebooks))
     with torch.autocast('cpu', dtype=torch.bfloat16):
         loss, _, _, _ = predict_batch(model, codes, torch.tensor([5, 8]))
     assert loss.dtype == torch.float32 and torch.isfinite(loss)

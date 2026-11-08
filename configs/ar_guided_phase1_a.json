@@ -1,0 +1,26 @@
+{
+  "model": {
+    "d_model": 256,
+    "n_layers": 6,
+    "n_heads": 8,
+    "n_kv_heads": 4,
+    "ff_hidden": 768,
+    "dropout": 0.05,
+    "max_seq_len": 2304,
+    "n_codebooks": 2
+  },
+  "manifest": "data/dac8_corpus_expanded/manifest_prefix2.json",
+  "out_dir": "runs/ar_guided_phase1_a",
+  "seconds": 8,
+  "prompt_seconds": 2,
+  "batch_size": 4,
+  "grad_accum": 4,
+  "max_steps": 5000,
+  "warmup_steps": 100,
+  "eval_every": 250,
+  "save_every": 500,
+  "eval_windows": 64,
+  "sample_every": 0,
+  "sample_count": 0,
+  "prompt_sample_count": 0
+}

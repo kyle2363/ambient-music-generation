@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -22,7 +23,7 @@ def main():
     args = parser.parse_args()
     store = CodeStore(args.manifest)
     model, payload = load_model(args.checkpoint, device=args.device, dataset_fingerprint=store.fingerprint)
-    frames = int(payload['train_config']['seconds']*75)
+    frames = math.ceil(payload['train_config']['seconds']*store.frame_rate)
     result = evaluate(model, store, store.evaluation_descriptors(args.split, frames), frames,
                       batch_size=args.batch_size, unigram=train_unigram(store))
     report = {'checkpoint_sha256': file_hash(args.checkpoint), 'split': args.split,

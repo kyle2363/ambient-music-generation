@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EnCodec listening room</title>
+<style>
+:root{color-scheme:dark;--bg:#10121a;--card:#181c28;--card2:#1f2433;--line:#2d3345;--text:#eef1f8;--muted:#a3abbf;--accent:#c5b4ff;--green:#9fe3c4;--warn:#ffcf8a;--bad:#ff9fb0;--real:#7d869c}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 10% -10%,#29224a,transparent 50%),var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif;min-height:100vh}
+main{max-width:1180px;margin:auto;padding:28px 20px 120px}h1{margin:0;font-size:26px;letter-spacing:-.6px}h2{font-size:19px;margin:28px 0 12px}h3{font-size:15px;margin:0}
+.muted{color:var(--muted)}header{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;align-items:flex-end;margin-bottom:18px}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}button,select{font:inherit;color:inherit;background:#252b3c;border:1px solid #3d4559;border-radius:10px;padding:8px 14px;cursor:pointer}
+button:hover{border-color:var(--accent)}button[aria-pressed=true]{background:var(--accent);color:#1a1230;border-color:var(--accent);font-weight:600}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.toolbar{display:flex;gap:14px;flex-wrap:wrap;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px 14px}
+.toolbar label{display:flex;gap:8px;align-items:center;cursor:pointer}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px}.card.playing{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.card header{margin:0 0 8px;align-items:baseline}.pill{font-size:12px;border:1px solid var(--line);border-radius:20px;padding:1px 8px;color:var(--muted)}
+.take{display:grid;grid-template-columns:auto 1fr auto;gap:10px;align-items:center;padding:6px 0;border-top:1px solid var(--line)}
+.take:first-of-type{border-top:0}.play{width:76px;padding:6px 8px;font-size:13px;text-align:left}.play.real{color:var(--real)}
+svg.env{width:100%;height:40px;display:block;cursor:pointer;background:var(--card2);border-radius:6px}
+.env .gen{fill:none;stroke:var(--accent);stroke-width:1.6}.env .ref{fill:none;stroke:var(--real);stroke-width:1.2;stroke-dasharray:3 3}.env .p{stroke:#5d6680;stroke-width:1}.env .head{stroke:var(--green);stroke-width:2}
+.rate{display:flex;gap:2px}.rate button{padding:2px 5px;border:0;background:none;font-size:16px;color:#4d556b}.rate button.on{color:var(--warn)}
+.flag{font-size:11px;padding:0 6px;border-radius:8px;margin-left:6px}.flag.fade{background:#4a3324;color:var(--warn)}.flag.flat{background:#45252e;color:var(--bad)}
+.legend{font-size:12px;display:flex;gap:14px;flex-wrap:wrap}.legend i{display:inline-block;width:18px;height:0;border-top:2px solid var(--accent);vertical-align:middle;margin-right:4px}.legend i.r{border-top:2px dashed var(--real)}
+footer.bar{position:fixed;left:0;right:0;bottom:0;background:#141826ee;backdrop-filter:blur(8px);border-top:1px solid var(--line);padding:10px 20px}
+footer.bar .in{max-width:1180px;margin:auto;display:flex;gap:14px;align-items:center}#now{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}audio{width:min(440px,45vw)}
+kbd{border:1px solid var(--line);border-radius:4px;padding:0 5px;background:#242a3a;font-size:12px}
+@media(max-width:640px){main{padding:18px 12px 150px}.grid{grid-template-columns:1fr}footer.bar .in{flex-wrap:wrap}audio{width:100%}}
+</style></head><body><main>
+<header><div><h1>EnCodec listening room</h1><div class="muted" id="meta">Loading…</div></div>
+<div class="legend"><span><i></i>generated loudness</span><span><i class="r"></i>real song</span><span>│ end of prompt</span></div></header>
+<div class="tabs" id="tabs"></div>
+<div class="toolbar">
+<label><input type="checkbox" id="norm" checked> Even out loudness (playback only)</label>
+<label>Play <select id="part"><option value="0">from start (with prompt)</option><option value="1">from 1 s before the prompt ends</option></select></label>
+<label><input type="checkbox" id="auto"> Auto-play next</label>
+<button id="csv">Download ratings CSV</button>
+<span class="muted"><kbd>Space</kbd> pause · <kbd>N</kbd> next · <kbd>R</kbd> real for this card · <kbd>1</kbd>–<kbd>5</kbd> rate</span>
+</div>
+<p class="muted" id="intro"></p>
+<div id="list"></div>
+</main>
+<footer class="bar"><div class="in"><strong id="now">Nothing playing</strong><audio id="player" controls preload="auto"></audio></div></footer>
+<script>
+const $=id=>document.getElementById(id),player=$('player');
+const SECTIONS={favourites:['Your songs','The model continues 5 s of each favourite song from four points in the track. Takes A and B use temperature 1.0 / top-k 250; take C is a little safer (0.9 / top-k 100). These songs were in training, so some memory of the real song is expected.'],
+unseen:['Unseen songs','Validation songs the model never trained on. This is the honest test of whether it can continue music it has not memorised.'],
+train:['Random training songs','Random songs from the training set, for comparison with the unseen ones.'],
+unconditional:['From nothing','No prompt at all — the model invents 20 s from silence.']};
+let data,clips=[],flat=[],cur=-1,tab='favourites',ctx,gain,src;
+let ratings={};try{ratings=JSON.parse(localStorage.getItem('encodec-ratings')||'{}')}catch{}
+const store=()=>{try{localStorage.setItem('encodec-ratings',JSON.stringify(ratings))}catch{}};
+const db=r=>20*Math.log10(r+1e-9),mean=a=>a.reduce((x,y)=>x+y,0)/Math.max(1,a.length);
+function flags(c){const e=c.envelope,q=4,P=data.info.prompt_seconds*q,start=mean(e.slice(Math.max(0,P-2*q),P)),end=mean(e.slice(-3*q));
+ const out=[];const refDrop=c.reference?start-mean(c.reference.envelope.slice(-3*q)):0;
+ if(c.section!=='unconditional'&&start-end>9&&start-end-refDrop>6)out.push(['fade','fades out']);
+ if(c.codes.length&&c.codes[0].max_code_fraction>.4)out.push(['flat','stuck / static']);
+ if(c.section==='unconditional'&&db(c.rms)<-35)out.push(['flat','near silent']);return out}
+function envSvg(c){const W=300,H=40,lo=-50,hi=-5,n=c.envelope.length,x=i=>i/(n-1)*W,y=v=>H-(Math.max(lo,Math.min(hi,v))-lo)/(hi-lo)*H;
+ const path=e=>e.map((v,i)=>`${i?'L':'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+ const px=c.section==='unconditional'?-10:data.info.prompt_seconds/data.info.seconds*W;
+ return `<svg class="env" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" data-id="${c.id}" aria-label="Loudness over time; click to seek">
+ <line class="p" x1="${px}" x2="${px}" y1="0" y2="${H}"/>${c.reference?`<path class="ref" d="${path(c.reference.envelope)}"/>`:''}<path class="gen" d="${path(c.envelope)}"/><line class="head" x1="-5" x2="-5" y1="0" y2="${H}"/></svg>`}
+function stars(id){const r=ratings[id]||0;return `<div class="rate" data-id="${id}" aria-label="Rating">${[1,2,3,4,5].map(n=>`<button data-n="${n}" class="${n<=r?'on':''}" aria-label="${n} stars">★</button>`).join('')}</div>`}
+function render(){const [title,intro]=SECTIONS[tab];$('intro').textContent=intro;
+ for(const b of $('tabs').children)b.setAttribute('aria-pressed',String(b.dataset.tab===tab));
+ const groups=new Map();for(const c of clips.filter(c=>c.section===tab)){if(!groups.has(c.group_key))groups.set(c.group_key,[]);groups.get(c.group_key).push(c)}
+ const bySong=new Map();for(const g of groups.values()){const s=g[0].song;if(!bySong.has(s))bySong.set(s,[]);bySong.get(s).push(g)}
+ flat=[];let html='';
+ for(const [song,gs] of bySong){if(tab==='favourites')html+=`<h2>${song}</h2>`;html+='<div class="grid">';
+  for(const g of gs){const c0=g[0],t=c0.start_seconds,when=t==null?'':`${Math.floor(t/60)}:${String(Math.round(t%60)).padStart(2,'0')}`;
+   html+=`<article class="card" data-key="${c0.group_key}"><header><h3>${tab==='favourites'?'Prompt at '+when:c0.song}</h3><span class="pill">${tab==='favourites'||tab==='unconditional'?c0.group_key:'at '+when}</span></header>`;
+   if(c0.reference)html+=`<div class="take"><button class="play real" data-real="${c0.id}">▶ Real</button><span class="muted" style="font-size:13px">the actual song after the prompt (codec decoded)</span><span></span></div>`;
+   for(const c of g){flat.push(c);const f=flags(c).map(([k,t])=>`<span class="flag ${k}">${t}</span>`).join('');
+    html+=`<div class="take"><button class="play" data-id="${c.id}">▶ Take ${c.take}</button><div>${envSvg(c)}<div class="muted" style="font-size:11px">t ${c.temperature} · k ${c.top_k}${f}</div></div>${stars(c.id)}</div>`}
+   html+='</article>'}
+  html+='</div>'}
+ $('list').innerHTML=html||'<p class="muted">No clips in this section.</p>';mark()}
+function ensureAudio(){if(ctx)return;try{ctx=new AudioContext();src=ctx.createMediaElementSource(player);gain=ctx.createGain();src.connect(gain).connect(ctx.destination)}catch{ctx=null}}
+function setGain(rms,peak){if(!gain)return;const g=$('norm').checked?Math.min(Math.pow(10,-16/20)/Math.max(rms,1e-4),0.98/Math.max(peak,1e-4),8):1;gain.gain.value=g}
+function playClip(c,real=false){ensureAudio();ctx&&ctx.resume();const a=real?c.reference:c;cur=flat.indexOf(c);player.dataset.id=c.id;player.dataset.real=real?'1':'';
+ player.src=a.file;setGain(a.rms,a.peak);const s=$('part').value==='1'&&c.section!=='unconditional'?Math.max(0,data.info.prompt_seconds-1):0;
+ if(s)player.addEventListener('loadedmetadata',()=>{player.currentTime=s},{once:true});player.play().catch(()=>{});
+ $('now').textContent=`${real?'Real':'Take '+c.take} · ${c.song}${c.start_seconds!=null?' @ '+c.start_seconds+'s':''}`;mark()}
+function mark(){document.querySelectorAll('.card').forEach(e=>e.classList.toggle('playing',flat[cur]&&e.dataset.key===flat[cur].group_key));
+ document.querySelectorAll('.play').forEach(b=>b.setAttribute('aria-pressed',String((b.dataset.id||b.dataset.real)===player.dataset.id&&(!!b.dataset.real)===!!player.dataset.real)))}
+player.ontimeupdate=()=>{document.querySelectorAll('.env .head').forEach(l=>l.setAttribute('x1',-5)||l.setAttribute('x2',-5));const svg=document.querySelector(`.env[data-id="${player.dataset.id}"]`);if(svg&&player.duration){const x=player.currentTime/player.duration*300;const h=svg.querySelector('.head');h.setAttribute('x1',x);h.setAttribute('x2',x)}};
+player.onended=()=>{if($('auto').checked&&cur+1<flat.length)playClip(flat[cur+1])};
+$('list').addEventListener('click',e=>{const p=e.target.closest('.play');if(p){const c=clips.find(x=>x.id===(p.dataset.id||p.dataset.real));return playClip(c,!!p.dataset.real)}
+ const r=e.target.closest('.rate button');if(r){const id=r.parentElement.dataset.id,n=+r.dataset.n;ratings[id]=ratings[id]===n?0:n;store();r.parentElement.outerHTML=stars(id);return}
+ const s=e.target.closest('svg.env');if(s){const c=clips.find(x=>x.id===s.dataset.id),b=s.getBoundingClientRect(),f=(e.clientX-b.left)/b.width;
+  if(player.dataset.id===c.id&&!player.dataset.real&&player.duration){player.currentTime=f*player.duration;player.play()}else{playClip(c);player.addEventListener('loadedmetadata',()=>{player.currentTime=f*player.duration},{once:true})}}});
+$('norm').onchange=()=>{const c=flat[cur];if(c){const a=player.dataset.real?c.reference:c;setGain(a.rms,a.peak)}};
+document.addEventListener('keydown',e=>{if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName))return;const c=flat[cur];
+ if(e.key===' '){e.preventDefault();if(player.src)player.paused?player.play():player.pause();else if(flat[0])playClip(flat[0])}
+ if(e.key==='n'||e.key==='N'){if(cur+1<flat.length)playClip(flat[cur+1])}
+ if((e.key==='r'||e.key==='R')&&c&&c.reference)playClip(c,true);
+ if(/^[1-5]$/.test(e.key)&&c){ratings[c.id]=+e.key;store();const el=document.querySelector(`.rate[data-id="${c.id}"]`);if(el)el.outerHTML=stars(c.id)}});
+$('csv').onclick=()=>{const rows=[['clip','section','song','start_seconds','take','temperature','top_k','stars']];for(const c of clips)rows.push([c.id,c.section,c.song,c.start_seconds??'',c.take,c.temperature,c.top_k,ratings[c.id]||'']);
+ const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='encodec-ratings.csv';a.click()};
+fetch('clips.json').then(r=>r.json()).then(d=>{data=d;clips=d.clips;const i=d.info;
+ $('meta').textContent=`${clips.length} clips · ${i.seconds}s each, ${i.prompt_seconds}s prompt · ${i.checkpoint} · ${i.created}`;
+ for(const k of Object.keys(SECTIONS)){const n=clips.filter(c=>c.section===k).length;if(!n)continue;const b=document.createElement('button');b.dataset.tab=k;b.textContent=`${SECTIONS[k][0]} (${n})`;b.onclick=()=>{tab=k;render()};$('tabs').append(b)}
+ render()}).catch(e=>{$('meta').textContent='Could not load clips.json: '+e.message});
+</script></body></html>

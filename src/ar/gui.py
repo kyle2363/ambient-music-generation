@@ -22,7 +22,7 @@ def build_ui():
         prompt_seconds = gr.Number(value=2, minimum=0, label='Prompt duration to use (seconds; 0 ignores prompt)')
         with gr.Row():
             temperature = gr.Slider(0, 2, value=1, step=.05, label='Temperature')
-            top_k = gr.Number(value=250, minimum=0, maximum=1024, precision=0, label='Top k (0 disables)')
+            top_k = gr.Number(value=250, minimum=0, maximum=2048, precision=0, label='Top k (0 disables)')
             top_p = gr.Slider(.01, 1, value=1, step=.01, label='Top p')
             seed = gr.Number(value=42, precision=0, label='Seed')
         generate_button = gr.Button('Generate')
@@ -34,8 +34,9 @@ def build_ui():
             try:
                 model, metadata = load_model(path, device='cpu')
                 cfg = model.config
-                maximum = min(30., (cfg.max_seq_len-cfg.n_codebooks+1)/75)
-                message = f'AR v2 | {sum(p.numel() for p in model.parameters())/1e6:.2f}M parameters | max {maximum:.2f}s | step {metadata["step"]}'
+                maximum = min(30., (cfg.max_seq_len-cfg.n_codebooks+1)/cfg.frame_rate)
+                codec_name = metadata['codec'].get('model', 'dac').split('_')[0].upper()
+                message = f'AR v2 | {codec_name}-{cfg.n_codebooks} | {sum(p.numel() for p in model.parameters())/1e6:.2f}M parameters | max {maximum:.2f}s | step {metadata["step"]}'
                 return message, gr.update(maximum=maximum, value=min(8., maximum))
             except Exception as exc:
                 raise gr.Error(str(exc)) from exc
@@ -48,7 +49,8 @@ def build_ui():
                     prompt_seconds=float(prompt_duration) if prompt_path else None,
                     temperature=float(temp), top_k=int(k), top_p=float(p), seed=int(selected_seed),
                     on_step=lambda done, total: progress(done/total))
-                return (24000, audio.numpy()), f'Generated {audio.numel()/24000:.2f}s on {selected_device}.'
+                rate = metadata['codec']['sample_rate']
+                return (rate, audio.numpy()), f'Generated {audio.numel()/rate:.2f}s on {selected_device}.'
             except Exception as exc:
                 raise gr.Error(str(exc)) from exc
         generate_button.click(on_generate, inputs=[checkpoint, device, seconds, prompt, prompt_seconds,

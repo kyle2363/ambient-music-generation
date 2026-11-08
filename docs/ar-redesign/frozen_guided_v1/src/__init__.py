@@ -1,0 +1,1 @@
+"""Make `src` a package so `python -m src.encode` works."""

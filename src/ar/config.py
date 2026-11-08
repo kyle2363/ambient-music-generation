@@ -18,10 +18,12 @@ class ModelConfig:
     dropout: float = 0.05
     max_seq_len: int = 2304
     rope_theta: float = 10000.0
+    # Codec frame rate (75 = DAC-24k, 50 = EnCodec-32k). Older checkpoints omit it.
+    frame_rate: int = 75
 
     def __post_init__(self):
         for key in ('n_codebooks', 'vocab_size', 'd_model', 'n_layers', 'n_heads',
-                    'n_kv_heads', 'ff_hidden', 'max_seq_len'):
+                    'n_kv_heads', 'ff_hidden', 'max_seq_len', 'frame_rate'):
             value = getattr(self, key)
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
                 raise ValueError(f'{key} must be a positive integer')
@@ -31,6 +33,19 @@ class ModelConfig:
             raise ValueError('RoPE head width must be even')
         if not 0 <= self.dropout < 1 or not math.isfinite(self.rope_theta) or self.rope_theta <= 0:
             raise ValueError('Invalid dropout or RoPE theta')
+
+
+def check_model_codec(model: ModelConfig, codec: dict | None = None):
+    """Model vocabulary/frame rate must match a registered codec (and its metadata)."""
+    from .codecs import SPECS
+    matches = [name for name, s in SPECS.items() if s['vocab_size'] == model.vocab_size
+               and s['frame_rate'] == model.frame_rate and model.n_codebooks in s['allowed_codebooks']]
+    if not matches:
+        raise ValueError('Model vocab_size/frame_rate/n_codebooks match no supported codec '
+                         '(DAC: 1024/75/2,4,8; EnCodec-32k: 2048/50/4)')
+    if codec is not None and (codec.get('model') not in matches or codec['n_codebooks'] != model.n_codebooks):
+        raise ValueError('Model configuration and codec metadata disagree')
+    return matches[0]
 
 
 @dataclass(frozen=True)
@@ -58,6 +73,12 @@ class TrainConfig:
     # Bounded memorization only. Empty means normal deterministic song sampling.
     fixed_train_groups: int = 0
     fixed_start_frame: int = 750
+    # Sample training sources in proportion to their duration (long tracks get
+    # coverage per minute equal to short ones). False keeps uniform-per-source.
+    sample_by_duration: bool = False
+    # Full step_XXXXXX.pt snapshots (with optimizer, ~0.5 GB at 46M params).
+    # 0 means every save_every; last.pt is always refreshed every save_every.
+    snapshot_every: int = 0
 
     def __post_init__(self):
         for key in ('batch_size', 'grad_accum', 'max_steps', 'eval_every', 'save_every', 'eval_windows'):
@@ -69,14 +90,15 @@ class TrainConfig:
             raise ValueError('Training settings must be finite')
         if not 0 < self.seconds <= 30 or not 0 <= self.min_lr <= self.lr or self.lr <= 0 or self.weight_decay < 0:
             raise ValueError('Invalid crop duration or optimizer settings')
-        if int(self.seconds * 75) + self.model.n_codebooks - 1 > self.model.max_seq_len:
+        if math.ceil(self.seconds * self.model.frame_rate) + self.model.n_codebooks - 1 > self.model.max_seq_len:
             raise ValueError('Crop exceeds delayed model context')
+        if self.snapshot_every < 0:
+            raise ValueError('snapshot_every cannot be negative')
         if self.sample_every < 0 or self.sample_count < 0 or self.prompt_sample_count < 0:
             raise ValueError('Sample intervals and counts cannot be negative')
         if not 0 <= self.prompt_seconds <= self.seconds or self.fixed_train_groups < 0 or self.fixed_start_frame < 0:
             raise ValueError('Invalid prompt or fixed-clip settings')
-        if self.model.n_codebooks != 4 or self.model.vocab_size != 1024:
-            raise ValueError('This DAC training pipeline requires four 1024-entry codebooks')
+        check_model_codec(self.model)
 
     @classmethod
     def load(cls, path: str | Path):

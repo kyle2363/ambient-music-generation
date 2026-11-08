@@ -1,0 +1,55 @@
+{
+  "seed": 42,
+  "sampling": {
+    "temperature": 1.0,
+    "top_k": 250,
+    "top_p": 1.0
+  },
+  "datasets": {
+    "4": {
+      "manifest": "data\\ar_manifest.json",
+      "fingerprint": "8b06ee92937525535a3708bcc239709c5f43b51e49e84c07c27ed44b61cb7e9b"
+    },
+    "8": {
+      "manifest": "data\\dac8_corpus_expanded\\manifest.json",
+      "fingerprint": "68d767d03acb90027c39c1abc15dcb427ee926e0fec4a6831018227ca0fd8faf"
+    }
+  },
+  "clips": [
+    {
+      "source_stem": "bb46655ab8b8afb3",
+      "4": {
+        "group": "e1f625e14340011e790be5ade021ac639742bb97df86ac39a3f36db1801c0e59",
+        "start": 750
+      },
+      "8": {
+        "group": "00f83a4be6526f948d1932630649418f9d6f55cdee2f6de3994caecf4693a823",
+        "start": 750
+      }
+    },
+    {
+      "source_stem": "cb300870aad4eb53",
+      "4": {
+        "group": "ddba4b74a0db904479aed1a6fa82b08419b93c093323762a85e1933bfaf5bcb1",
+        "start": 750
+      },
+      "8": {
+        "group": "018fde38e13857e8ac8a039b64b8a864f23fafdef21aba348fd4918835adbdbe",
+        "start": 750
+      }
+    },
+    {
+      "source_stem": "f336f0574f2b0738",
+      "4": {
+        "group": "70135e608abee44bc31d8b41680ae3472ed8ee8d540fe7a0acc65daebb9c8bad",
+        "start": 750
+      },
+      "8": {
+        "group": "01e76ae5e535e51c32684386166bb1a1469970b46089cb9e4689096b7fbccdb3",
+        "start": 750
+      }
+    }
+  ],
+  "known_failure_passage": "unidentified; these are three fixed matched validation sources",
+  "alignment": "same trimmed-source frame offsets; old preprocessing provenance is unverified"
+}

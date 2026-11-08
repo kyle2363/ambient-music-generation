@@ -105,7 +105,8 @@ class AudioAR(nn.Module):
         if isinstance(module, (nn.Embedding, nn.Linear)):
             nn.init.normal_(module.weight, std=0.02)
 
-    def forward(self, tokens: torch.Tensor, cache: KVCache | None = None, *, use_cache=False):
+    def forward(self, tokens: torch.Tensor, cache: KVCache | None = None, *, use_cache=False,
+                input_bias: torch.Tensor | None = None):
         if tokens.ndim != 3 or tokens.size(-1) != self.config.n_codebooks or tokens.dtype != torch.long:
             raise ValueError('Delayed tokens must be int64 [batch, steps, codebooks]')
         position = cache.position if cache else 0
@@ -114,7 +115,12 @@ class AudioAR(nn.Module):
         if cache and (len(cache.layers) != len(self.blocks) or any(k.size(2) != position or v.shape != k.shape
                                                                                 for k, v in cache.layers)):
             raise ValueError('Malformed KV cache')
-        x = self.drop(sum(e(tokens[:, :, i]) for i, e in enumerate(self.embeddings)) / math.sqrt(self.config.n_codebooks))
+        x = sum(e(tokens[:, :, i]) for i, e in enumerate(self.embeddings)) / math.sqrt(self.config.n_codebooks)
+        if input_bias is not None:
+            if input_bias.shape != x.shape or not bool(torch.isfinite(input_bias).all()):
+                raise ValueError('Input conditioning must be finite [batch, steps, width]')
+            x = x + input_bias
+        x = self.drop(x)
         present = []
         for i, block in enumerate(self.blocks):
             x, kv = block(x, position, cache.layers[i] if cache else None)

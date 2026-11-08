@@ -1,0 +1,7 @@
+# Optional: EnCodec-32k codec comparison/encoding only. Never imported by the
+# trainer, which reads cached codes. Pinned with uv --exclude-newer 2026-10-20.
+-r ar.txt
+transformers==5.20.2
+safetensors==0.8.0
+tokenizers==0.23.3
+regex==2026.9.29

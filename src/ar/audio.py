@@ -5,13 +5,12 @@ from pathlib import Path
 
 import torch
 
-from .data import CODEC, default_codec_weights, file_hash
+from .data import default_codec_weights, file_hash, validate_codec_metadata
 
 
 def validate_codec(codec, weights=None):
     weights = Path(weights) if weights else default_codec_weights()
-    if any(codec.get(k) != v for k, v in CODEC.items()):
-        raise ValueError('Unsupported codec metadata')
+    validate_codec_metadata(codec)
     if not weights.is_file() or file_hash(weights) != codec.get('weights_sha256'):
         raise ValueError('DAC weights are missing or differ from the checkpoint codec fingerprint')
     return weights
@@ -21,10 +20,13 @@ class Codec:
     def __init__(self, metadata, *, device='cpu', weights=None):
         from dac.model import DAC
         path = validate_codec(metadata, weights)
+        self.n_codebooks = metadata['n_codebooks']
         self.device = device
-        self.model = DAC.load(path).to(device).eval()
+        self.model = DAC.load(path).to(device).eval().requires_grad_(False)
         if self.model.sample_rate != 24000 or self.model.hop_length != 320 or self.model.codebook_size != 1024:
             raise ValueError('Loaded codec geometry disagrees with metadata')
+        if self.model.n_codebooks < self.n_codebooks:
+            raise ValueError('Loaded codec has too few codebooks')
 
     def load(self, path, seconds=None):
         import soundfile as sf
@@ -50,17 +52,18 @@ class Codec:
     @torch.inference_mode()
     def encode(self, waveform):
         x = self.model.preprocess(waveform.unsqueeze(0).to(self.device), 24000)
-        _, codes, _, _, _ = self.model.encode(x, n_quantizers=4)
+        _, codes, _, _, _ = self.model.encode(x, n_quantizers=self.n_codebooks)
         return codes.transpose(1, 2).long()
 
     @torch.inference_mode()
-    def decode(self, codes, *, samples=None, n_codebooks=4):
-        if codes.ndim != 3 or codes.shape[0] != 1 or codes.shape[-1] != 4 or codes.dtype != torch.long:
-            raise ValueError('Decode requires int64 codes [1, frames, 4]')
+    def decode(self, codes, *, samples=None, n_codebooks=None):
+        if codes.ndim != 3 or codes.shape[0] != 1 or codes.shape[-1] != self.n_codebooks or codes.dtype != torch.long:
+            raise ValueError(f'Decode requires int64 codes [1, frames, {self.n_codebooks}]')
         if bool(((codes < 0) | (codes >= 1024)).any()):
             raise ValueError('Out-of-range code cannot be sent to DAC')
-        if not isinstance(n_codebooks, int) or not 1 <= n_codebooks <= 4:
-            raise ValueError('n_codebooks must be between one and four')
+        n_codebooks = self.n_codebooks if n_codebooks is None else n_codebooks
+        if type(n_codebooks) is not int or not 1 <= n_codebooks <= self.n_codebooks:
+            raise ValueError(f'n_codebooks must be between one and {self.n_codebooks}')
         z, _, _ = self.model.quantizer.from_codes(codes[..., :n_codebooks].transpose(1, 2).to(self.device))
         target = codes.size(1)*320 if samples is None else samples
         if not isinstance(target, int) or not 0 < target <= codes.size(1)*320:
@@ -108,6 +111,8 @@ def audio_summary(waveform):
 
 
 def code_summary(codes):
+    if codes.size(1) == 0:
+        return []
     result = []
     for k in range(codes.shape[-1]):
         values = codes[..., k].flatten().cpu()

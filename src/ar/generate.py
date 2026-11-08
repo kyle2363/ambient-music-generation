@@ -5,7 +5,8 @@ import math
 
 import torch
 
-from .audio import Codec, audio_summary, code_summary, duration_frames, write_wav
+from .audio import audio_summary, code_summary
+from .codecs import duration_frames, make_codec, write_wav
 from .checkpoint import load_model
 from .sampling import sample_codes, validate_sampling
 
@@ -19,21 +20,21 @@ def generate(model, metadata, *, seconds=20., prompt_path=None, prompt_seconds=N
     if prompt_seconds is not None and prompt_seconds > 0 and not prompt_path:
         raise ValueError('Positive prompt duration requires --prompt audio')
     device = str(next(model.parameters()).device)
-    codec = codec or Codec(metadata['codec'], device=device)
+    codec = codec or make_codec(metadata['codec'], device=device)
     prompt = None
     if prompt_path and prompt_seconds != 0:
         # Read at most the requested prompt, or total duration plus one frame to
         # detect an overlong untrimmed prompt without loading an entire song.
-        read_seconds = prompt_seconds if prompt_seconds is not None else seconds+1/75
+        read_seconds = prompt_seconds if prompt_seconds is not None else seconds+1/codec.frame_rate
         waveform = codec.load(prompt_path, seconds=read_seconds)
-        if waveform.size(-1) > round(seconds*24000):
+        if waveform.size(-1) > round(seconds*codec.sample_rate):
             raise ValueError('Prompt is longer than total generation duration')
         prompt = codec.encode(waveform)
         if prompt.size(1) > frames:
             raise ValueError('Encoded prompt exceeds the requested duration')
     codes = sample_codes(model, frames, prompt=prompt, temperature=temperature,
                          top_k=top_k, top_p=top_p, seed=seed, on_step=on_step)
-    audio = codec.decode(codes, samples=round(seconds*24000))
+    audio = codec.decode(codes, samples=round(seconds*codec.sample_rate))
     return audio, codes
 
 
@@ -54,9 +55,10 @@ def main():
     audio, codes = generate(model, metadata, seconds=args.seconds, prompt_path=args.prompt,
                             prompt_seconds=args.prompt_seconds, temperature=args.temperature,
                             top_k=args.top_k, top_p=args.top_p, seed=args.seed)
-    write_wav(args.out, audio)
+    rate = metadata['codec']['sample_rate']
+    write_wav(args.out, audio, rate)
     import json
-    print(json.dumps({'out': args.out, 'sample_rate': 24000, 'samples': audio.numel(),
+    print(json.dumps({'out': args.out, 'sample_rate': rate, 'samples': audio.numel(),
                       'audio': audio_summary(audio), 'codebooks': code_summary(codes)}, indent=2))
 
 
