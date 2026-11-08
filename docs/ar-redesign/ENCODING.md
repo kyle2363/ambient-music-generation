@@ -26,7 +26,24 @@ ends a run after N recordings.
 The recording list, artist labels and exact-duplicate groups come from the
 existing v1 cache (`--base-manifest`, default `data/encodec_corpus/manifest.json`).
 Keep `data/encodec_corpus` until v2 is complete; v1 is also what the first run's
-checkpoints were trained on. 2,872 recordings in about 2,400 title families.
+checkpoints were trained on.
+
+Audio files under `--audio-dir` (default `train_data`, `""` disables) that the v1
+inventory lacks are added too. Their stem is `n` + 15 hex digits of the SHA-256
+of the path relative to the audio directory; they have no artist labels and are
+tagged `origin: audio_dir` in `job.json`. Adding or moving files later changes
+the plan fingerprint, so an unfinished job refuses to resume; use a new
+`--out-dir` (finished per-recording outputs cannot be carried over).
+
+As of 2026-11-07: 2,872 inventory recordings plus 551 new files (~28 h; minecraft,
+blu velvet, cxlt, dear gravity, new_random, melowmark, owsey, ...) = 3,423
+recordings in about 2,850 title families (3,059 train / 182 val / 182 test).
+
+A source that fails to decode, or is under 2 s after trimming, gets
+`songs/<stem>.skip.json` with the error and is left out; `complete.json` lists
+skipped recordings. Exact-code duplicates the inventory did not know about (for
+example a new file that copies an old song under another name) are detected at
+assembly and moved to the split of their smallest stem (`duplicate_split_moves`).
 
 ## Per-recording processing
 
@@ -71,4 +88,5 @@ comparable with the first run's.
 - `job.json`: frozen plan (sources, splits, settings, weights hash).
 - `songs/`: per-recording arrays and records (keep until the corpus is accepted).
 
-Expected size: ~133 hours of audio (v1: ~181 h), ~190 MB of codes.
+Expected size: ~161 hours of audio (v1: ~181 h before the cap), ~230 MB of codes;
+the smoke subsets ran at 100-130× realtime, so roughly 1.5-2.5 hours.

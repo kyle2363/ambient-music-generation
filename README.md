@@ -29,7 +29,9 @@ point `--directory` at another listening folder to browse a newer set.
 
 `python -m src.ar.encode` re-encodes every recording listed in the existing
 `data/encodec_corpus` (the inventory: source paths, artists and exact-duplicate
-groups) into `data/encodec_corpus_v2`. Per recording: mono, 32 kHz, 40 dB edge
+groups), plus any audio file in `train_data` the inventory lacks (551 new files,
+~28 h, as of 2026-11-07), into `data/encodec_corpus_v2` (~161 h). Unreadable or
+too-short files are skipped and listed in `complete.json`. Per recording: mono, 32 kHz, 40 dB edge
 trim, **first 20 minutes only**, then **-16 LUFS integrated loudness** with a
 **-1 dBTP** (4× oversampled) ceiling. Gain only: no limiter or compression, so a
 peaky track ends up quieter than -16 LUFS rather than squashed.

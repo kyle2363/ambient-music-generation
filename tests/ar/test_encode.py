@@ -1,6 +1,7 @@
 """Corpus v2 preprocessing: song families/splits, duration cap and loudness normalization.
 CPU only; no codec weights are loaded."""
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -99,3 +100,86 @@ def test_preprocess_trims_caps_and_normalizes(tmp_path):
     assert abs(lufs(waveform) - encode.TARGET_LUFS) < .3
     uncapped, info = preprocess(path)
     assert not info['capped'] and uncapped.size(-1) == info['trimmed_samples']
+
+
+def test_new_files_are_discovered_with_stable_stems(tmp_path):
+    root = tmp_path/'train_data'
+    (root/'old').mkdir(parents=True)
+    (root/'new artist').mkdir()
+    (root/'folder.mp3').mkdir()                              # a directory with an audio suffix is ignored
+    for name in ('old/a.opus', 'new artist/b.aac', 'new artist/c.MP3', 'new artist/notes.txt', 'tool.py'):
+        (root/name).write_bytes(b'x')
+    found = encode.discover_new_sources(root, [root/'old'/'a.opus'], taken_stems=['abc'])
+    assert [Path(s['path']).name for s in found] == ['b.aac', 'c.MP3']
+    assert all(s['origin'] == 'audio_dir' and s['artists'] == [] and s['source_id'] == s['stem'] for s in found)
+    again = encode.discover_new_sources(root, [str(root/'old'/'a.opus')])
+    assert [s['stem'] for s in again] == [s['stem'] for s in found]          # path-derived, deterministic
+    with pytest.raises(ValueError, match='collision'):
+        encode.discover_new_sources(root, [], taken_stems=[found[0]['stem']])
+
+
+def test_new_upload_of_an_old_song_joins_its_family_split():
+    names = [f'artist - song {i} (128kbit_AAC).aac' for i in range(60)] + ['song 7 (sped up).mp3']
+    splits = assign_family_splits(sources(names))
+    assert splits['s060'] == splits['s007']
+
+
+def test_exact_duplicates_across_splits_are_reconciled():
+    splits = {'a': 'val', 'b': 'train', 'c': 'test', 'd': 'train'}
+    hashes = {'a': 'h1', 'b': 'h1', 'c': 'h2', 'd': 'h3'}
+    fixed, moved = encode.reconcile_duplicate_splits(hashes, splits)
+    assert fixed == {'a': 'val', 'b': 'val', 'c': 'test', 'd': 'train'} and moved == ['b']
+    assert encode.reconcile_duplicate_splits({'a': 'h', 'b': 'g'}, {'a': 'val', 'b': 'train'})[1] == []
+
+
+class FakeCodec:
+    hop_length = 640
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def encode(self, batch):
+        frames = math.ceil(batch.size(-1)/self.hop_length)
+        level = int(batch.abs().mean()*1e4) % 2048           # same audio -> same codes
+        return torch.full((batch.size(0), frames, 4), level, dtype=torch.long)
+
+
+def test_encode_corpus_skips_bad_sources_and_reconciles_duplicates(tmp_path, monkeypatch):
+    from src.ar.data import CodeStore, fingerprint
+    weights = tmp_path/'weights.safetensors'
+    weights.write_bytes(b'fake')
+    names = {'s0': 'train', 's1': 'train', 's2': 'train', 's3': 'val', 's4': 'test', 'dup': 'test', 'bad': 'train'}
+    srcs = []
+    for stem, split in names.items():
+        path = tmp_path/f'{stem}.wav'
+        path.write_bytes(stem.encode())
+        srcs.append({'stem': stem, 'source_id': stem, 'path': str(path), 'artists': [], 'origin': 'inventory',
+                     'split': split})
+    plan = {'format_version': 2, 'codec': {**encode.codec_geometry(4, encode.ENCODEC), 'weights_sha256': encode.file_hash(weights)},
+            'sources': srcs}
+    plan['fingerprint'] = fingerprint(plan)
+    amplitude = {'s0': .1, 's1': .2, 's2': .3, 's3': .4, 's4': .5, 'dup': .1}   # 'dup' copies s0's audio
+
+    def fake_preprocess(path):
+        stem = Path(path).stem
+        if stem == 'bad':
+            raise ValueError('Recording too short after trimming')
+        return torch.full((1, 3*SAMPLE_RATE), amplitude[stem]), {'samples': 3*SAMPLE_RATE, 'capped': False,
+                                                                  'loudness': {'gain_db': 0.}}
+    monkeypatch.setattr(encode, 'make_plan', lambda *a, **k: plan)
+    monkeypatch.setattr(encode, 'default_codec_weights', lambda *_: weights)
+    monkeypatch.setattr(encode, 'EncodecCodec', FakeCodec)
+    monkeypatch.setattr(encode, 'preprocess', fake_preprocess)
+    out = tmp_path/'corpus'
+    first = encode.encode_corpus('unused', out, workers=1, stop_after=2)
+    assert first['complete'] is False
+    result = encode.encode_corpus('unused', out, workers=1)              # resumes, skips 'bad', assembles
+    assert result['complete'] and result['recordings'] == 6
+    assert [s['stem'] for s in result['skipped']] == ['bad'] and 'too short' in result['skipped'][0]['error']
+    assert result['duplicate_split_moves'] == ['s0']                      # joins 'dup' (smallest stem) in test
+    store = CodeStore(out/'manifest.json')
+    test_stems = {stem for g in store.manifest['splits']['test'] for stem in store.groups[g]['stems']}
+    assert {'s0', 'dup', 's4'} <= test_stems
+    del store                                                            # release the cache memmap (Windows)
+    import gc; gc.collect()
+    assert encode.encode_corpus('unused', out, workers=1)['recordings'] == 6   # rerun: nothing re-encoded

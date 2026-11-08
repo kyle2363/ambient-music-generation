@@ -1,8 +1,12 @@
 """Resumable EnCodec-32k corpus encoding (corpus v2); never launches training.
 
 The source inventory (recordings, artists and exact-duplicate groups) comes
-from an existing EnCodec cache (default: data/encodec_corpus). Each recording is
-decoded, mixed to mono, resampled to 32 kHz and 40 dB edge-trimmed, then:
+from an existing EnCodec cache (default: data/encodec_corpus), plus any audio
+file under --audio-dir (default: train_data) that the inventory lacks; those get
+a stem hashed from their relative path and no artist labels. A recording that
+cannot be decoded, or is under 2 s after trimming, is recorded in
+songs/<stem>.skip.json and left out instead of stopping the job. Each recording
+is decoded, mixed to mono, resampled to 32 kHz and 40 dB edge-trimmed, then:
 
 * capped to its first MAX_MINUTES minutes (hour-long loops and mixes no longer
   dominate duration-weighted sampling);
@@ -13,7 +17,9 @@ decoded, mixed to mono, resampled to 32 kHz and 40 dB edge-trimmed, then:
 
 Splits are redrawn 90/5/5 over *song families*: an original and its slowed,
 reverb, sped-up, loop or extended uploads share one family, so they can never
-land in different splits. Exact duplicates are always in one family.
+land in different splits. Inventory duplicate groups are joined into one family;
+any further exact-code duplicates found at assembly (e.g. a newly added copy of
+an old song under another name) move to the split of their smallest stem.
 
 Stop with Ctrl+C; rerun the same command to resume (finished recordings are
 kept). The trainable manifest.json appears only after every recording is done.
@@ -179,7 +185,36 @@ def preprocess(path, max_seconds=MAX_MINUTES*60):
                       'loudness': loudness}
 
 
-def make_plan(base_manifest, weights, device, limit=None):
+AUDIO_EXTENSIONS = {'.aac', '.opus', '.mp3', '.wav', '.flac', '.m4a', '.ogg', '.webm'}
+
+
+def path_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def new_stem(audio_dir, path):
+    """Deterministic stem for a recording not in the base inventory (relative path hash)."""
+    relative = Path(path).resolve().relative_to(Path(audio_dir).resolve()).as_posix()
+    return 'n' + hashlib.sha256(relative.encode('utf-8')).hexdigest()[:15]
+
+
+def discover_new_sources(audio_dir, known_paths, taken_stems=()):
+    """Audio files under audio_dir that are not in the base inventory, sorted by path."""
+    known = {path_key(p) for p in known_paths}
+    found, stems = [], set(taken_stems)
+    for path in sorted(Path(audio_dir).rglob('*')):
+        if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS or path_key(path) in known:
+            continue
+        stem = new_stem(audio_dir, path)
+        if stem in stems:
+            raise ValueError(f'Stem collision for {path}')
+        stems.add(stem)
+        found.append({'stem': stem, 'source_id': stem, 'path': str(path.resolve()), 'artists': [],
+                      'origin': 'audio_dir'})
+    return found
+
+
+def make_plan(base_manifest, weights, device, limit=None, audio_dir='train_data'):
     base = CodeStore(base_manifest, verify_hashes=False)
     index = read_json(base.manifest['cache_index'])
     artists = read_json(Path(base.manifest['cache_index']).parent/'artist_map.json')
@@ -188,18 +223,25 @@ def make_plan(base_manifest, weights, device, limit=None):
         if song.get('augmentation'):
             continue
         sources.append({'stem': song['stem'], 'source_id': song.get('source_id', song['stem']),
-                        'path': song['source']['path'], 'artists': artists.get(song['stem'], [])})
+                        'path': song['source']['path'], 'artists': artists.get(song['stem'], []),
+                        'origin': 'inventory'})
+    if audio_dir:
+        sources += discover_new_sources(audio_dir, [s['path'] for s in sources], [s['stem'] for s in sources])
     sources.sort(key=lambda s: s['stem'])
     split_of = assign_family_splits(sources, [g['stems'] for g in base.groups.values()])
     for s in sources:
         s['split'] = split_of[s['stem']]
     if limit:  # bounded smoke subset: keep all three splits represented
         by_split = {k: [s for s in sources if s['split'] == k] for k in ('train', 'val', 'test')}
-        sources = by_split['train'][:max(1, limit-4)] + by_split['val'][:2] + by_split['test'][:2]
+        train = max(1, limit-4)
+        added = [s for s in by_split['train'] if s['origin'] == 'audio_dir'][:train//2]
+        old = [s for s in by_split['train'] if s['origin'] != 'audio_dir'][:train-len(added)]
+        sources = sorted(old+added, key=lambda s: s['stem']) + by_split['val'][:2] + by_split['test'][:2]
     codec = {**codec_geometry(4, ENCODEC), 'weights_sha256': file_hash(weights),
              'encoding_provenance': 'encodec_source_reencode_v2', 'encoder_settings': SETTINGS,
              'encoder_runtime': {'torch': str(torch.__version__), 'device': device}}
     plan = {'format_version': 2, 'base_manifest_fingerprint': base.fingerprint, 'codec': codec,
+            'audio_dir': str(Path(audio_dir).resolve()) if audio_dir else None,
             'limit': limit, 'sources': sources}
     return {**plan, 'fingerprint': fingerprint(plan)}
 
@@ -254,6 +296,11 @@ def atomic_npy(path, values):
     atomic_replace(temporary, path)
 
 
+def skip_record(out, stem):
+    path = out/'songs'/f'{stem}.skip.json'
+    return read_json(path) if path.exists() else None
+
+
 def done_record(out, stem):
     record_path, array_path = out/'songs'/f'{stem}.json', out/'songs'/f'{stem}.npy'
     if not record_path.exists() or not array_path.exists():
@@ -282,20 +329,43 @@ def encode_waveform(codec, waveform, batch_chunks=8):
     return codes.numpy().astype(np.int16)
 
 
+def reconcile_duplicate_splits(payload_hashes, splits):
+    """Exact-code duplicates must share a split (the manifest groups them). A
+    duplicate pair whose families were drawn into different splits joins the split of
+    its smallest stem; returns the new mapping and the stems that moved."""
+    by_hash = {}
+    for stem, digest in payload_hashes.items():
+        by_hash.setdefault(digest, []).append(stem)
+    result, moved = dict(splits), []
+    for stems in by_hash.values():
+        target = splits[min(stems)]
+        for stem in sorted(stems):
+            if result[stem] != target:
+                result[stem] = target
+                moved.append(stem)
+    return result, moved
+
+
 def assemble(out, plan, weights):
-    songs, artist_map, splits, offset = [], {}, {}, 0
+    songs, artist_map, splits, hashes, skipped, offset = [], {}, {}, {}, [], 0
     with (out/'cache.bin.tmp').open('wb') as handle:
         for source in plan['sources']:
             record = done_record(out, source['stem'])
+            if record is None:
+                skipped.append({'stem': source['stem'], 'path': source['path'],
+                                'error': skip_record(out, source['stem'])['error']})
+                continue
             values = np.load(out/'songs'/f'{source["stem"]}.npy', allow_pickle=False)
             handle.write(values.tobytes())
             songs.append({'stem': source['stem'], 'source_id': source['source_id'], 'offset': offset,
                           'T': int(len(values)), 'source': record['provenance'], 'augmentation': None})
             artist_map[source['stem']] = source['artists']
             splits[source['stem']] = source['split']
+            hashes[source['stem']] = hashlib.sha256(np.ascontiguousarray(values).tobytes()).hexdigest()
             offset += len(values)
         handle.flush()
         os.fsync(handle.fileno())
+    splits, moved = reconcile_duplicate_splits(hashes, splits)
     atomic_replace(out/'cache.bin.tmp', out/'cache.bin')
     atomic_json(out/'cache.index.json', {'n_q': 4, 'dtype': 'int16', 'frames': offset,
                                          'codec': plan['codec'], 'songs': songs})
@@ -304,14 +374,16 @@ def assemble(out, plan, weights):
     capped = sum(s['source'].get('capped', False) for s in songs)
     summary = {'complete': True, 'manifest': str(out/'manifest.json'), 'dataset_fingerprint': manifest['fingerprint'],
                'recordings': len(songs), 'capped_recordings': capped, 'hours': offset/50/3600,
-               'splits': {k: len(v) for k, v in manifest['splits'].items()}, 'training_started': False}
+               'splits': {k: len(v) for k, v in manifest['splits'].items()},
+               'duplicate_split_moves': moved, 'skipped': skipped, 'training_started': False}
     atomic_json(out/'complete.json', summary)
     return summary
 
 
-def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4, stop_after=None):
+def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4, stop_after=None,
+                  audio_dir='train_data'):
     weights = default_codec_weights(ENCODEC)
-    plan = make_plan(base_manifest, weights, device, limit)
+    plan = make_plan(base_manifest, weights, device, limit, audio_dir)
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     with writer_lock(out), encoder_precision():
@@ -322,9 +394,9 @@ def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4
         else:
             atomic_json(job, plan)
         (out/'songs').mkdir(exist_ok=True)
-        todo = [s for s in plan['sources'] if done_record(out, s['stem']) is None]
-        print(f'{len(plan["sources"])-len(todo)}/{len(plan["sources"])} recordings already encoded; {len(todo)} to go',
-              flush=True)
+        todo = [s for s in plan['sources'] if done_record(out, s['stem']) is None and skip_record(out, s['stem']) is None]
+        print(f'{len(plan["sources"])-len(todo)}/{len(plan["sources"])} recordings already encoded or skipped; '
+              f'{len(todo)} to go', flush=True)
         codec = EncodecCodec(plan['codec'], device=device, weights=weights) if todo else None
         started, encoded_seconds = time.perf_counter(), 0.
         # Decoding/resampling/loudness runs ahead in worker threads (FFmpeg releases the GIL).
@@ -334,7 +406,14 @@ def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4
                 for ahead in todo[i:i+workers*2]:
                     if ahead['stem'] not in pending:
                         pending[ahead['stem']] = pool.submit(preprocess, ahead['path'])
-                waveform, provenance = pending.pop(source['stem']).result()
+                try:
+                    waveform, provenance = pending.pop(source['stem']).result()
+                except Exception as exc:  # unreadable/too-short source: record and continue
+                    atomic_json(out/'songs'/f'{source["stem"]}.skip.json',
+                                {'path': source['path'], 'error': f'{type(exc).__name__}: {exc}'[:2000],
+                                 'job_fingerprint': plan['fingerprint']})
+                    print(f'[{i+1}/{len(todo)}] SKIPPED {source["path"]}: {exc}', flush=True)
+                    continue
                 provenance['source_sha256'] = file_hash(source['path'])
                 codes = encode_waveform(codec, waveform)
                 array_path = out/'songs'/f'{source["stem"]}.npy'
@@ -359,6 +438,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--base-manifest', default='data/encodec_corpus/manifest.json',
                         help='Existing EnCodec cache supplying the recording inventory')
+    parser.add_argument('--audio-dir', default='train_data',
+                        help='Also encode audio files here that the inventory lacks ("" disables)')
     parser.add_argument('--out-dir', required=True)
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--limit', type=int, help='Encode a small subset (smoke test); use its own --out-dir')
@@ -368,15 +449,19 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(4)
     if args.plan_only:
-        plan = make_plan(args.base_manifest, default_codec_weights(ENCODEC), args.device, args.limit)
+        plan = make_plan(args.base_manifest, default_codec_weights(ENCODEC), args.device, args.limit,
+                         args.audio_dir or None)
         counts = {k: sum(s['split'] == k for s in plan['sources']) for k in ('train', 'val', 'test')}
         families = len({family_key(s['path']) for s in plan['sources']})
-        print(json.dumps({'recordings': len(plan['sources']), 'title_families': families, 'splits': counts,
+        new = [s for s in plan['sources'] if s.get('origin') == 'audio_dir']
+        print(json.dumps({'recordings': len(plan['sources']), 'new_from_audio_dir': len(new),
+                          'new_by_split': {k: sum(s['split'] == k for s in new) for k in ('train', 'val', 'test')},
+                          'title_families': families, 'splits': counts,
                           'fingerprint': plan['fingerprint']}, indent=2))
         return
     try:
         result = encode_corpus(args.base_manifest, args.out_dir, device=args.device, limit=args.limit,
-                               workers=args.workers, stop_after=args.stop_after)
+                               workers=args.workers, stop_after=args.stop_after, audio_dir=args.audio_dir or None)
     except KeyboardInterrupt:
         print('\nStopped. Finished recordings are saved; rerun the same command to resume.', flush=True)
         raise SystemExit(130)

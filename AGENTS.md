@@ -48,8 +48,10 @@
   training follows. Corpus v2 (data/encodec_corpus_v2): 40 dB edge trim, first
   20 minutes, -16 LUFS integrated with a -1 dBTP gain-only ceiling, splits over
   song families (title with artist/bitrate/variant annotations removed, unioned
-  with exact duplicates). Never write into data/encodec_corpus (v1, the
-  inventory and the first run's data). Augmentation, if added, writes a separate
+  with exact duplicates; unknown exact duplicates are reconciled at assembly).
+  Inventory = data/encodec_corpus plus files in train_data it lacks; unreadable
+  sources are skipped and reported, never silently dropped. Never write into
+  data/encodec_corpus (v1, the inventory and the first run's data). Augmentation, if added, writes a separate
   cache; variants share source identity and split and never augment validation/test.
 - Validation windows stay fixed. Test data is not used by training or selection.
   Near-duplicate audio with different IDs and codes remains a known limitation.
