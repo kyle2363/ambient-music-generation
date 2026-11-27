@@ -1,20 +1,20 @@
+import argparse
 import os
 import sys
+from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-RADIO_DIR = r"..\radio"
-MODEL_DIR = os.path.join(RADIO_DIR, "data", "separator_models")
-OUTPUT_DIR = r"instrumentals"
-AUDIO_BASE = os.path.join(RADIO_DIR, "audio_files")
+PROJECT_ROOT = Path(__file__).resolve().parent
+RADIO_DIR = PROJECT_ROOT.parent / "radio"
 
 SKIP_SUBDIRS = ["chill", "dub", "house", "ncs extra", "trap_dnb_other"]
 
 
-def build_skip_set():
+def build_skip_set(output_dir):
     skip = set()
     for sub in SKIP_SUBDIRS:
-        subdir = os.path.join(OUTPUT_DIR, sub)
+        subdir = os.path.join(output_dir, sub)
         if not os.path.isdir(subdir):
             continue
         for fname in os.listdir(subdir):
@@ -23,13 +23,21 @@ def build_skip_set():
     return skip
 
 
-def extract_instrumentals(from_song=None, to_song=None, single_file=None):
+def extract_instrumentals(
+    from_song=None,
+    to_song=None,
+    single_file=None,
+    *,
+    audio_dir=RADIO_DIR / "audio_files",
+    model_dir=RADIO_DIR / "data" / "separator_models",
+    output_dir=PROJECT_ROOT / "instrumentals",
+):
     from audio_separator.separator import Separator
 
     sep = Separator(
         log_level=30,
-        model_file_dir=MODEL_DIR,
-        output_dir=OUTPUT_DIR,
+        model_file_dir=os.fspath(model_dir),
+        output_dir=os.fspath(output_dir),
         output_format="WAV",
         normalization_threshold=0.9,
         output_single_stem="instrumental",
@@ -40,15 +48,15 @@ def extract_instrumentals(from_song=None, to_song=None, single_file=None):
 
     if single_file:
         print(f"Processing test file: {single_file}")
-        result = sep.separate(single_file)
+        result = sep.separate(os.fspath(single_file))
         print(f"Output files: {result}")
         return result
 
-    skip_set = build_skip_set()
+    skip_set = build_skip_set(output_dir)
     print(f"Skipping {len(skip_set)} already-instrumental tracks from subfolders")
 
     already_extracted = set()
-    for fname in os.listdir(OUTPUT_DIR):
+    for fname in os.listdir(output_dir):
         if "_(" in fname and fname.lower().endswith(".wav"):
             already_extracted.add(fname)
     if already_extracted:
@@ -63,7 +71,7 @@ def extract_instrumentals(from_song=None, to_song=None, single_file=None):
     total_processed = 0
 
     for song_dir in SONG_DIRS:
-        folder = os.path.join(AUDIO_BASE, song_dir)
+        folder = os.path.join(audio_dir, song_dir)
         if not os.path.isdir(folder):
             continue
         mp3s = sorted([f for f in os.listdir(folder) if f.lower().endswith(".mp3")])
@@ -88,16 +96,27 @@ def extract_instrumentals(from_song=None, to_song=None, single_file=None):
     print(f"\nDone! Processed: {total_processed}, Skipped: {total_skipped}")
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Extract instrumental tracks.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test", type=Path, metavar="FILE")
+    mode.add_argument("--batch", type=int, nargs="*", metavar="SONG_NUMBER")
+    parser.add_argument("--audio-dir", type=Path, default=RADIO_DIR / "audio_files")
+    parser.add_argument("--model-dir", type=Path, default=RADIO_DIR / "data" / "separator_models")
+    parser.add_argument("--output-dir", type=Path, default=PROJECT_ROOT / "instrumentals")
+    from_song, to_song = None, None
+    args = parser.parse_args()
+    if args.batch is not None:
+        if len(args.batch) > 2:
+            parser.error("--batch accepts at most two song numbers")
+        bounds = [1, 5]
+        bounds[:len(args.batch)] = args.batch
+        from_song, to_song = bounds
+    extract_instrumentals(
+        from_song, to_song, single_file=args.test,
+        audio_dir=args.audio_dir, model_dir=args.model_dir, output_dir=args.output_dir,
+    )
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--test":
-        test_file = sys.argv[2] if len(sys.argv) > 2 else None
-        if test_file:
-            extract_instrumentals(test_file)
-        else:
-            print("Usage: python extract_instrumentals.py --test <filepath>")
-    elif len(sys.argv) > 1 and sys.argv[1] == "--batch":
-        from_ = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-        to_ = int(sys.argv[3]) if len(sys.argv) > 3 else 5
-        extract_instrumentals(from_, to_)
-    else:
-        extract_instrumentals()
+    main()

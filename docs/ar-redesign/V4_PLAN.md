@@ -102,7 +102,8 @@ on the 52.5M model should drop. Whether it does is for the first run to show.
 Expectation: the steps below should give a consistent palette and phrase-level
 coherence. Song-level form (intro, build, section change) is unlikely at 285 h.
 A separate planning stage is **not** proposed: the oracle chroma/energy guide
-experiment (`SLOW_GUIDE.md` in commit `1aee006`) gave no musical win.
+experiment (`docs/ar-redesign/SLOW_GUIDE.md` at
+`archive/dac-guided-experiments`) gave no musical win.
 
 ## 3. Constraints
 

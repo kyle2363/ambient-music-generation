@@ -228,9 +228,12 @@ adds chosen songs. Its log-mel distances are a rough guide; listening decides.
 
 ## History
 
-Original baseline: `7e07be4` (tag `baseline/pre-ar-redesign-2026-11-04`). Design:
-`docs/ar-redesign/PLAN.md`. The DAC-4/DAC-8 pilots, prefix-2 probe, oracle
-slow-guide experiments and codec comparison were removed from the tree after
-commit `1aee006`, which snapshots them. Historical agent instructions:
-`docs/legacy/AGENTS_PRE_AR_V2.md`; older architecture/diffusion notes are in
-`docs/legacy/`.
+The original baseline is tagged `baseline/pre-ar-redesign-2026-11-04`.
+See [the AR redesign plan](docs/ar-redesign/PLAN.md) for the design. The
+`archive/dac-guided-experiments` tag preserves the DAC-4/DAC-8 pilots, prefix-2
+probe, oracle slow-guide experiments and codec comparison. Historical agent
+instructions and older architecture and diffusion notes are in [docs/legacy](docs/legacy/).
+
+## License
+
+This project's source code is licensed under the [Apache License 2.0](LICENSE).

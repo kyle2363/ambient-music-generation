@@ -1,11 +1,18 @@
-"""Generate audio demos comparing n_q=1..5 from a source clip."""
-import sys, math
-sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parent.parent))
+"""Generate audio demos comparing n_q=1..6 from a source clip."""
+import argparse
+import math
+import sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("source", help="Path to a source audio file")
+src = parser.parse_args().source
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch
 from src.encode import load_audio, decode_audio, save_audio, _get_model, SAMPLE_RATE
 
-src = r"instrumentals\input.mp3"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 print(f"Loading: {src}")
@@ -62,4 +69,4 @@ for higher in [2, 3, 4, 5, 6]:
     drms = delta.pow(2).mean().sqrt().item()
     print(f"  delta(n_q={higher} - n_q={lower}): rms={drms:.6f}")
 
-print("\nDone! bench/nq_1.wav through bench/nq_5.wav")
+print("\nDone! bench/nq_1.wav through bench/nq_6.wav")

@@ -50,7 +50,7 @@ The AR harness also measured quiet output. In the seed-2026 V4-large audit, 11 o
 
 A ten-clip reconstruction benchmark helped evaluate the change in audio representation. Its reported mean mel-spectrum error was 2.18 dB for the VAE round trip evaluated in 32 kHz mono and 2.66 dB for EnCodec at the same output format. The VAE also preserved stereo information. This benchmark measured the codec stage, before any generator had to invent the next sound. The local source is `runs/ld_vae_recon/report.json`.
 
-Diffusion training began with roughly 30-second windows and expanded to 60 seconds. The 157.5M-parameter, 20-layer run completed 16,000 updates in 3 hours 39 minutes on an A40. A later 383M-parameter run trained on an L40S for 24,000 updates and ended at 0.9956 EMA validation flow loss. Its sample set includes one-minute generations and two-minute extended exports. [Wide-model excerpt](media/ld-wide.mp3) · [383M model, full minute](media/ld-oscar.mp3) · [Compute record](../../OSCAR.md)
+Diffusion training began with roughly 30-second windows and expanded to 60 seconds. The 157.5M-parameter, 20-layer run completed 16,000 updates in 3 hours 39 minutes on an A40. A later 383M-parameter run trained on an L40S for 24,000 updates and ended at 0.9956 EMA validation flow loss. Its sample set includes one-minute generations and two-minute extended exports. [Wide-model excerpt](media/ld-wide.mp3) · [383M model, full minute](media/ld-oscar.mp3)
 
 ![Training and validation curves for the Oscar AR and diffusion runs](media/validation.png)
 

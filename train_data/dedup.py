@@ -1,4 +1,6 @@
+import argparse
 import os
+import shutil
 import subprocess
 import tempfile
 import glob
@@ -9,11 +11,6 @@ from pathlib import Path
 
 import numpy as np
 
-FPCALC = r"fpcalc"
-FFMPEG = r"ffmpeg"
-MUSIC_DIR = r"music"
-CACHE_FILE = os.path.join(os.path.dirname(MUSIC_DIR), "fingerprint_cache.pkl")
-
 DURATION_TOLERANCE = 0.08
 SIMILARITY_THRESHOLD = 0.90
 SUPPORTED_EXTS = {".aac", ".opus", ".mp3", ".flac", ".ogg", ".wav", ".m4a", ".wma"}
@@ -23,10 +20,10 @@ FP_DURATION = 60
 FP_BANDS = 16
 
 
-def get_fpcalc_info(path):
+def get_fpcalc_info(path, fpcalc="fpcalc"):
     try:
         result = subprocess.run(
-            [FPCALC, "-raw", "-length", str(FP_DURATION), path],
+            [fpcalc, "-raw", "-length", str(FP_DURATION), path],
             capture_output=True, text=True, timeout=60
         )
         if result.returncode != 0:
@@ -39,11 +36,11 @@ def get_fpcalc_info(path):
         return None
 
 
-def spectral_fingerprint(path):
+def spectral_fingerprint(path, ffmpeg="ffmpeg"):
     tmp = tempfile.mktemp(suffix=".raw")
     try:
         subprocess.run(
-            [FFMPEG, "-y", "-i", path, "-t", str(FP_DURATION),
+            [ffmpeg, "-y", "-i", path, "-t", str(FP_DURATION),
              "-ac", "1", "-ar", str(FP_SR), "-f", "s16le", tmp],
             capture_output=True, timeout=60
         )
@@ -116,51 +113,65 @@ def score_quality(path):
     return base
 
 
-def load_cache():
-    if os.path.exists(CACHE_FILE):
-        with open(CACHE_FILE, "rb") as f:
+def load_cache(cache_file):
+    if cache_file.exists():
+        with cache_file.open("rb") as f:
             return pickle.load(f)
     return {}
 
 
-def save_cache(cache):
-    os.makedirs(os.path.dirname(CACHE_FILE), exist_ok=True)
-    with open(CACHE_FILE, "wb") as f:
+def save_cache(cache, cache_file):
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    with cache_file.open("wb") as f:
         pickle.dump(cache, f)
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Report likely duplicate recordings.")
+    parser.add_argument("music_dir", type=Path, help="Directory to scan recursively")
+    parser.add_argument("--fpcalc", default="fpcalc", help="Chromaprint executable")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
+    args = parser.parse_args()
+    music_dir = args.music_dir.resolve()
+    if not music_dir.is_dir():
+        parser.error(f"Music directory does not exist: {music_dir}")
+    fpcalc = shutil.which(args.fpcalc)
+    ffmpeg = shutil.which(args.ffmpeg)
+    if fpcalc is None or ffmpeg is None:
+        parser.error("Install fpcalc and ffmpeg or pass their executable paths.")
+    cache_file = music_dir.parent / "fingerprint_cache.pkl"
+
     print("Scanning audio files...")
     audio_files = []
     for ext in SUPPORTED_EXTS:
-        audio_files.extend(glob.glob(os.path.join(MUSIC_DIR, "**", f"*{ext}"), recursive=True))
+        audio_files.extend(glob.glob(os.path.join(music_dir, "**", f"*{ext}"), recursive=True))
     audio_files = sorted(set(audio_files))
     print(f"Found {len(audio_files)} audio files")
 
-    cache = load_cache()
+    cache = load_cache(cache_file)
 
     print("Getting durations / computing fingerprints...")
     file_data = []
     for i, path in enumerate(audio_files):
-        rel = os.path.relpath(path, MUSIC_DIR)
+        rel = os.path.relpath(path, music_dir)
 
         if path in cache:
             dur, fp = cache[path]
         else:
-            dur = get_fpcalc_info(path)
+            dur = get_fpcalc_info(path, fpcalc)
             if dur is None:
                 print(f"  [{i+1}/{len(audio_files)}] {rel} — SKIP (no duration)")
                 continue
-            fp = spectral_fingerprint(path)
+            fp = spectral_fingerprint(path, ffmpeg)
             cache[path] = (dur, fp)
             if (i + 1) % 10 == 0 or i == len(audio_files) - 1:
-                save_cache(cache)
+                save_cache(cache, cache_file)
 
         if fp is not None:
             file_data.append((path, dur, fp))
         print(f"  [{i+1}/{len(audio_files)}] {rel} — {dur:.0f}s")
 
-    save_cache(cache)
+    save_cache(cache, cache_file)
     print(f"\nProcessed {len(file_data)}/{len(audio_files)} files")
 
     if len(file_data) < 2:
@@ -236,7 +247,7 @@ def main():
             print(f"Group {g_idx}: {common if common else '(unknown track)'}")
             print(f"{'-'*70}")
             for rank, (path, size, quality, dur) in enumerate(items, 1):
-                rel = os.path.relpath(path, MUSIC_DIR)
+                rel = os.path.relpath(path, music_dir)
                 best = " << BEST" if rank == 1 else ""
                 print(f"  {rank}. {rel}")
                 print(f"     {dur:.0f}s | {format_size(path)} | quality={quality:.1f}{best}")
@@ -247,7 +258,7 @@ def main():
         print(f"Redundant files: {total_redundant}")
         report = {"groups": groups_found, "total_redundant": total_redundant}
 
-    report_path = os.path.join(os.path.dirname(MUSIC_DIR), "dedup_report.json")
+    report_path = music_dir.parent / "dedup_report.json"
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
     print(f"\nReport saved to: {report_path}")

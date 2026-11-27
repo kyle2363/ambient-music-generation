@@ -8,8 +8,7 @@ Build a clean, unconditional AR model using **four delayed parallel codebook str
 
 The current model flattens all codebooks into one token stream. The replacement uses one transformer step to predict four delayed streams with separate output heads. It remains autoregressive across steps. Separate codebook embedding tables preserve codebook identity. This is the approach described in [MusicGen's documentation](https://github.com/facebookresearch/audiocraft/blob/main/docs/MUSICGEN.md?plain=1) and [pattern implementation](https://facebookresearch.github.io/audiocraft/api_docs/audiocraft/modules/codebooks_patterns.html), rather than the legacy project's coarse-to-fine two-stage model.
 
-- Repository: `music-gen-2`.
-- Existing Git history was retained. Baseline commit: `7e07be4`, tag: `baseline/pre-ar-redesign-2026-11-04`.
+- Baseline: `baseline/pre-ar-redesign-2026-11-04`.
 - Planning branch: `plan/ar-v2-2026-11-04`. No remote is configured; nothing was published.
 - The snapshot includes the previously uncommitted implementation, requirements, and useful benchmark scripts. Audio, datasets, caches, environments, weights, generated output, IDE settings, and profiler traces are ignored. Previously tracked IDE settings and the profiler trace were removed from the new snapshot's index, but remain on disk and in older history.
 - Preserve the legacy production modules during implementation. Add the new runtime under `src/ar/`; make it the documented default after the gates below pass. The Git baseline is the reference for old behavior.

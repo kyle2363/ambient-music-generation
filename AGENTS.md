@@ -21,7 +21,8 @@
   and diffusion remain unchanged. New module commands are src.ar.data,
   src.ar.encode (EnCodec corpus v2), src.ar.train, src.ar.generate, src.ar.evaluate,
   src.ar.export_samples, src.ar.gui. DAC/guided experiment code was removed after
-  snapshot commit 1aee006; recover it from history rather than re-deriving it.
+  the `archive/dac-guided-experiments` snapshot; recover it from history rather
+  than re-deriving it.
 - src/ld/ is a separate latent-diffusion side package (not the legacy src/dit.py).
   So far src/ld/vae.py, a frozen Stable Audio Open VAE wrapper (stereo
   44.1 kHz, hop 2048, 64-channel latents), bench.ld_vae_recon, an announced

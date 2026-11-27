@@ -1,12 +1,11 @@
 r"""Process all vocal/ folders under instrumentals/ with UVR vocal removal.
 
-Run with the radio backend venv (where audio_separator is installed):
-  python process_vocal_folders.py
+Run with a Python environment that has audio_separator installed.
 """
 
 from __future__ import annotations
 
-import os
+import argparse
 import sys
 import time
 from pathlib import Path
@@ -14,7 +13,7 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 AUDIO_DIR = Path(__file__).resolve().parent / "instrumentals"
-MODEL_DIR = r"separator_models"
+MODEL_DIR = AUDIO_DIR.parent.parent / "radio" / "data" / "separator_models"
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".flac", ".ogg", ".aac", ".opus"}
 # Only process these (not .wav — already-processed instrumentals)
@@ -29,7 +28,7 @@ def find_vocal_folders(root: Path) -> list[Path]:
     return sorted(folders)
 
 
-def process_vocal_folder(vocal_dir: Path) -> int:
+def process_vocal_folder(vocal_dir: Path, model_dir: Path = MODEL_DIR) -> int:
     from audio_separator.separator import Separator
 
     files = sorted(
@@ -40,7 +39,7 @@ def process_vocal_folder(vocal_dir: Path) -> int:
 
     sep = Separator(
         log_level=30,
-        model_file_dir=MODEL_DIR,
+        model_file_dir=str(model_dir),
         output_dir=str(vocal_dir),
         output_format="WAV",
         normalization_threshold=0.9,
@@ -86,9 +85,13 @@ def process_vocal_folder(vocal_dir: Path) -> int:
 
 
 def main():
-    vocal_folders = find_vocal_folders(AUDIO_DIR)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audio-dir", type=Path, default=AUDIO_DIR)
+    parser.add_argument("--model-dir", type=Path, default=MODEL_DIR)
+    args = parser.parse_args()
+    vocal_folders = find_vocal_folders(args.audio_dir)
     if not vocal_folders:
-        print("No vocal/ folders found under instrumentals/.")
+        print(f"No vocal/ folders found under {args.audio_dir}.")
         return
 
     total_files = 0
@@ -98,7 +101,7 @@ def main():
         )
 
     print(f"Found {len(vocal_folders)} vocal/ folders with ~{total_files} files total")
-    print(f"Model dir: {MODEL_DIR}")
+    print(f"Model dir: {args.model_dir}")
     print()
 
     total_processed = 0
@@ -107,7 +110,7 @@ def main():
     for vf in vocal_folders:
         parent_name = vf.parent.name
         print(f"\n[{parent_name}] Processing {vf.name} ...")
-        n = process_vocal_folder(vf)
+        n = process_vocal_folder(vf, args.model_dir)
         total_processed += n
         removed_dir = vf.parent / "vocal removed"
         if n > 0 and vf.exists():
