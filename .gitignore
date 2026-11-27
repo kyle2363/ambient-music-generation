@@ -1,4 +1,6 @@
 # Python environments and caches
+/.cache/
+/.uv-cache*/
 .venv*/
 venv/
 __pycache__/

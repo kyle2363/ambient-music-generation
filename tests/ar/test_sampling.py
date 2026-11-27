@@ -76,3 +76,31 @@ def test_two_second_prompt_delayed_boundary(tiny_config):
     full = sample_codes(model, 154, prompt=prompt, temperature=0, use_cache=False)
     assert torch.equal(cached, full)
     assert torch.equal(cached[:, :150], prompt)
+
+
+def test_per_codebook_temperature(tiny_config):
+    from src.ar.sampling import temperatures
+    k = tiny_config.n_codebooks
+    model = AudioAR(tiny_config).eval()
+    # All-zero per-codebook temperatures equal scalar greedy decoding.
+    assert torch.equal(sample_codes(model, 5, temperature=[0.]*k), sample_codes(model, 5, temperature=0))
+    assert temperatures(0.5, k) == [0.5]*k
+    with pytest.raises(ValueError):
+        temperatures([1.]*(k+1), k)
+    with pytest.raises(ValueError):
+        sample_codes(model, 5, temperature=[1.]*(k-1)+[-1.])
+
+
+def test_harness_memorisation_runs():
+    import numpy as np
+    from bench.ar_v4_harness import longest_shared_run, window_hashes
+    train = np.arange(500) % 97
+    index = np.unique(window_hashes(train, 10))
+    copied = np.concatenate([np.full(5, 1000), train[100:140], np.full(5, 1001)])
+    assert longest_shared_run(copied, index, 10)[0] == 40
+    assert longest_shared_run(np.full(30, 1000), index, 10) == (0, 0)
+    assert window_hashes(np.arange(5), 10).size == 0
+    held = np.zeros(60, dtype=np.int64)
+    held_index = np.unique(window_hashes(held, 10))
+    assert longest_shared_run(held, held_index, 10)[0] == 60
+    assert longest_shared_run(held, held_index, 10, min_distinct=2) == (0, 0)

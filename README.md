@@ -1,4 +1,16 @@
-# AR music generator v2
+# Learning to generate ambient music
+
+I built two ways to generate music, one that predicts compressed audio tokens and another that generates stereo audio in a continuous latent space. Drones were the most convincing result. Give the models a drum or pad prompt and they sometimes pick up the sound, but rarely develop it into much more. I stopped when the available data and the gains I heard from scaling stopped justifying larger runs.
+
+![Frequency over time in a one-minute stereo diffusion generation](docs/project-review/media/one-minute.png)
+
+**Listen** · [One minute of stereo diffusion](docs/project-review/media/ld-oscar.mp3) · [30 seconds of autoregressive generation](docs/project-review/media/ar-oscar.mp3) · [Generated continuation after an eight-second prompt](docs/project-review/media/ld-continuation.mp3)
+
+The [project report](docs/project-review/REPORT.md) follows the first one-clip experiment through the final runs on Brown’s Oscar cluster. It includes the same seed sampled at two checkpoints, a context-length experiment, and the full-validation result. Open the [listening gallery](docs/project-review/listen.html) locally for all six examples.
+
+## AR v2 command reference
+
+
 
 Unconditional delayed-parallel autoregressive music model over frozen
 **EnCodec-32k** codes (4 codebooks × 2048 entries, 50 Hz, 32 kHz mono). Runtime:
@@ -44,7 +56,13 @@ Splits are redrawn 90/5/5 over **song families**. An original and its slowed,
 reverb, sped-up, pitched, remix, extended or loop uploads share one family (the
 title with artist, bitrate tag and variant annotations removed), and exact
 duplicates are always joined, so no variant of a training song is held out.
-`--plan-only` prints the family/split summary without encoding. Details:
+`--plan-only` prints the family/split summary and how many recordings a run
+would encode, without encoding. `--max-minutes N` changes the length cap and
+`--cap-overrides file.json` (`{"file name": minutes}`) gives single recordings
+their own cap; either re-encodes only recordings whose kept length changes.
+`configs/encodec_v2_cap_overrides.json` holds the 18 long files found to be
+loops or self-repeating mixes at 20 minutes; `Encode_EnCodec.cmd` runs with a
+60-minute cap and that file. Details:
 [`docs/ar-redesign/ENCODING.md`](docs/ar-redesign/ENCODING.md).
 
 Why: in corpus v1, 92 recordings of 15+ minutes (hour-long loops and mixes) were
@@ -68,6 +86,31 @@ prompted continuations held their level, but 4 of 6 unconditional samples
 drifted quiet or into digital silence.
 `configs/ar_encodec.json` is the first run's recipe (corpus v1, 10-second crops;
 best validation CE ≈ 3.935 at ~26k updates, flat from 24k).
+
+**V4 step 1 (small A/B pair, see docs/ar-redesign/V4_PLAN.md).**
+`configs/ar_v4a_a.json` (control) and `configs/ar_v4a_b.json` (time conditioning)
+are width 384, 8 layers (20.5M params), otherwise the v3 recipe, into
+`runs/ar_v4a_a` and `runs/ar_v4a_b`. With `time_conditioning` the model adds
+bucketed seconds-since-start and seconds-to-end embeddings (0-5, 5-15, 15-30,
+30-60, 60+; "remaining" has an extra *unknown* bucket for recordings cut at the
+20-minute cap). Sampling defaults to mid-song with 60+ s remaining. Harness:
+`python -m bench.ar_v4_harness --checkpoint ... --out ...` (`--end-ramp` asks a
+conditioned model for an ending; `--temperature 1,0.9,0.9,0.9` sets per-codebook
+temperature). `src.ar.evaluate --other-dataset` scores an older checkpoint on
+the current validation split.
+
+Run C (`configs/ar_v4a_c.json`, `Train_V4a_C.cmd`, into `runs/ar_v4a_c`) is run
+A with `exclude_end_seconds` 30 in place of the soft end ramp: no training crop
+reaches the last 30 s of its recording, and recordings too short for one full
+crop before the cutoff are never drawn (0 = off, the schedule is then
+unchanged). The cache and validation windows are untouched.
+Run D (`configs/ar_v4a_d.json`, `Train_V4a_D.cmd`, into `runs/ar_v4a_d`, not yet
+trained) is the hybrid: `exclude_end_seconds` 15, then an S-curve over the 20 s
+before the cutoff rising from `edge_end_floor` 0.05 to full weight
+(`edge_end_floor` is the end ramp's own floor; unset, it equals `edge_floor`).
+`python -m bench.ar_v4_diagnose --control ... --conditioned ... --out ...`
+scores validation CE by track position, with conditioning ablations, and
+measures quiet and level change on real validation audio.
 
 `configs/ar_encodec_v3.json` (what `Train_EnCodec_Burst.cmd` now runs, into
 `runs/ar_encodec_v3`) is v2 plus **14 layers** (52.5M params), 20k updates and
@@ -121,7 +164,8 @@ uv pip check --python .venv-ar/Scripts/python.exe
 ```
 
 Inputs: `requirements/ar.txt` (trainer), `ar-codec-review.txt` (EnCodec
-encode/decode, loudness), `ar-dev.txt`, `ar-gui.txt`. Stack: PyTorch 2.13 CUDA 13,
+encode/decode, loudness), `ar-dev.txt`, `ar-gui.txt`, `ld-vae.txt` (diffusers,
+for the VAE below). Stack: PyTorch 2.13 CUDA 13,
 TorchAudio 2.11. EnCodec-32k weights are CC-BY-NC (non-commercial use). The
 trainer imports no GUI, plotting or codec code; it reads cached codes.
 
@@ -133,6 +177,53 @@ Announced tiny GPU checks (memorization/correctness, not music quality):
 # Eight fixed 4-second clips, at most 180 training seconds and 3,000 updates.
 .\.venv-ar\Scripts\python.exe -m bench.ar_v2_overfit_eight --device cuda --check-resume --export-audio
 ```
+
+## Latent-diffusion side test (`src/ld`)
+
+Separate from `src/ar` and from the legacy diffusion modules. So far it is only
+a frozen wrapper for the Stable Audio Open VAE (`src/ld/vae.py`: stereo
+44.1 kHz, 64-channel latents at 21.5 per second), a codec ceiling test and the
+latent corpus encoder (`src.ld.encode`), and a rectified-flow transformer with
+its trainer (`src.ld.train`, config `configs/ld_v1_small.json`, 23M) and sampler
+(`src.ld.generate`, decodes with the VAE; the trainer never imports diffusers). Plan, test results and the other options considered:
+`docs/ld/PLAN.md`.
+
+The VAE is gated on Hugging Face under the Stability AI Community License.
+Accept the terms on the `stabilityai/stable-audio-open-1.0` page while signed
+in, then fetch only its `vae` folder; no code here downloads it:
+
+```powershell
+.\.venv-ar\Scripts\hf.exe download stabilityai/stable-audio-open-1.0 --include "vae/*"
+# Announced GPU check, inference only: 10 mid-song validation excerpts of 30 s.
+.\.venv-ar\Scripts\python.exe -m bench.ld_vae_recon --device cuda
+.\.venv-ar\Scripts\python.exe -m pytest tests/ld -q
+# Sustained training, needs readiness. Stops and saves after --max-minutes; resume with --resume.
+.\.venv-ar\Scripts\python.exe -m src.ld.train --config configs/ld_v1_small.json --device cuda --max-minutes 180
+.\.venv-ar\Scripts\python.exe -m src.ld.train --config configs/ld_v1_small.json --device cuda --resume runs/ld_v1_small/last.pt
+# Samples (EMA): unconditional windows and 8 s-prefix continuations of validation songs.
+.\.venv-ar\Scripts\python.exe -m src.ld.generate --checkpoint runs/ld_v1_small/last.pt --device cuda
+# 60 s windows, warm-started from ld_v1_base step 30k; needs readiness, plug the laptop in.
+.\Train_LD_60s.cmd
+# Long pieces from it can carry up to 30 s of context between windows.
+.\.venv-ar\Scripts\python.exe -m src.ld.generate --checkpoint runs/ld_v1_base_60s/last.pt --device cuda --count 4 --prompts 4 --long 3 --long-seconds 180 --context-seconds 30
+# Memorisation search over generated samples (announced short GPU check when wavs must be re-encoded).
+.\.venv-ar\Scripts\python.exe -m src.ld.memorisation --samples runs/ld_v1_base/samples_030000 runs/ld_v1_base/long_030000 --device cuda
+# Corpus-scale, foreground only, needs readiness. First time 20 files with seam checks:
+.\.venv-ar\Scripts\python.exe -m src.ld.encode --out-dir data/sao_latents_v1 --device cuda --stop-after 20 --check-seams 3
+# Rerun without --stop-after to resume and finish; manifest.json appears at the end.
+.\.venv-ar\Scripts\python.exe -m src.ld.encode --out-dir data/sao_latents_v1 --device cuda
+```
+
+`src.ld.encode` re-encodes every corpus v2 song group (one recording each) from
+its source file: the same trimmed and capped span, stereo at 44.1 kHz, corpus
+v2's boost-only gain lowered where a stereo channel would pass -1 dBTP. It writes
+float16 posterior means, the same splits as corpus v2, and per-channel
+statistics over the training split. Corpus v2 is only read.
+
+`bench.ld_vae_recon` writes `runs/ld_vae_recon/index.html`: each excerpt as the
+source, the VAE reconstruction and the EnCodec reconstruction from the corpus
+tokens, switchable at the same playback position. `--match "file name text"`
+adds chosen songs. Its log-mel distances are a rough guide; listening decides.
 
 ## History
 

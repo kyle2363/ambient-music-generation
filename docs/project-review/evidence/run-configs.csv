@@ -1,0 +1,16 @@
+run,width,layers,heads,crop_seconds,crop_latent_frames,batch_size,explicit_grad_accum,learning_rate,seed,configured_manifest_path,source
+ar_encodec,512,12,8,10,,8,2,0.0003,42,data/encodec_corpus/manifest.json,runs/ar_encodec/config.json
+ar_encodec_v2,512,12,8,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_encodec_v2/config.json
+ar_encodec_v3,512,14,8,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_encodec_v3/config.json
+ar_v3r,512,14,8,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v3r/config.json
+ar_v3r_30s,512,14,8,30,,8,2,0.0001,42,data/encodec_corpus_v2/manifest.json,runs/ar_v3r_30s/config.json
+ar_v4_large,768,16,12,30,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v4_large/config.json
+ar_v4a_a,384,8,6,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v4a_a/config.json
+ar_v4a_a2,384,8,6,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v4a_a2/config.json
+ar_v4a_b,384,8,6,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v4a_b/config.json
+ar_v4a_c,384,8,6,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v4a_c/config.json
+ar_v4a_d,384,8,6,20,,8,2,0.0003,42,data/encodec_corpus_v2/manifest.json,runs/ar_v4a_d/config.json
+ld_v1_base,640,12,10,,640,32,,0.0002,42,data/sao_latents_v1/manifest.json,runs/ld_v1_base/config.json
+ld_v1_base_60s,640,12,10,,1292,16,,0.0001,43,data/sao_latents_v1/manifest.json,runs/ld_v1_base_60s/config.json
+ld_v1_small,384,8,6,,640,32,,0.0003,42,data/sao_latents_v1/manifest.json,runs/ld_v1_small/config.json
+ld_v1_wide_60s,896,14,14,,1292,16,,0.00015,45,data/sao_latents_v1/manifest_ld217_clean_val.json,runs/ld_v1_wide_60s/config.json

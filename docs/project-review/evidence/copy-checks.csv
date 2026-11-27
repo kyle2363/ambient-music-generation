@@ -1,0 +1,5 @@
+source,sample_entries,flag_threshold,flags,window_seconds,indexed_windows,baseline_min
+runs/ld_v1_base/samples_030000/memorisation.json,15,0.25,0,9.98,1290752,0.00013
+runs/ld_v1_base_60s/samples_014312/memorisation.json,11,0.25,0,9.98,1290752,0.00013
+runs/ld_v1_wide_60s/samples_024000/memorisation.json,10,0.25,0,9.98,1508414,0.00013
+runs/oscar/ld383-60s/samples_024000/memorisation.json,10,0.25,0,9.98,1508414,0.00013

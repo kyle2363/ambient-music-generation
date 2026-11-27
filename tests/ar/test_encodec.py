@@ -154,6 +154,62 @@ def test_edge_weighting_moves_crops_inward_without_changing_sources(encodec_mani
         TrainConfig(edge_floor=0.0)
 
 
+def test_end_cutoff_keeps_every_crop_clear_of_the_track_end(encodec_manifest):
+    store = CodeStore(encodec_manifest)
+    frames, fps = 10, store.frame_rate
+    ids = store.manifest['splits']['train']
+    lengths = sorted(store.groups[g]['frames'] for g in ids)
+    # A cutoff that leaves some recordings too short and others eligible.
+    cut = max(1, (lengths[len(lengths)//2]-frames)//2)
+    seconds = cut/fps
+    for by_duration in (True, False):
+        kwargs = dict(seed=7, microstep=3, batch_size=2000, frames=frames, by_duration=by_duration)
+        off = store.training_descriptors(**kwargs)
+        assert off == store.training_descriptors(**kwargs, exclude_end_seconds=0.0)
+        on = store.training_descriptors(**kwargs, exclude_end_seconds=seconds)
+        assert on == CodeStore(encodec_manifest).training_descriptors(**kwargs, exclude_end_seconds=seconds)
+        assert all(d['start']+frames+cut <= store.groups[d['group']]['frames'] for d in on)
+        assert any(d['start']+frames+cut > store.groups[d['group']]['frames'] for d in off)
+        # Edge weighting still applies, measured from the cutoff.
+        both = store.training_descriptors(**kwargs, exclude_end_seconds=seconds, edge_floor=.1,
+                                          edge_start_seconds=.3, edge_end_seconds=.3)
+        assert all(d['start']+frames+cut <= store.groups[d['group']]['frames'] for d in both)
+    with pytest.raises(ValueError, match='long enough'):
+        store.training_descriptors(seed=7, microstep=3, batch_size=4, frames=frames,
+                                   exclude_end_seconds=(lengths[-1]+1)/fps)
+    with pytest.raises(ValueError, match='exclude_end_seconds'):
+        TrainConfig(exclude_end_seconds=-1.0)
+    assert TrainConfig().exclude_end_seconds == 0.0
+
+
+def test_end_floor_shapes_only_the_end_ramp(encodec_manifest):
+    from src.ar.data import edge_weight
+    assert edge_weight(0, 100, .25, 10, 20, .05) == pytest.approx(.25)
+    assert edge_weight(100, 0, .25, 10, 20, .05) == pytest.approx(.05)
+    assert edge_weight(100, 10, .25, 10, 20, .05) == pytest.approx(.525)
+    assert edge_weight(100, 20, .25, 10, 20, .05) == 1.0
+    assert edge_weight(3, 7, .25, 10, 20, None) == edge_weight(3, 7, .25, 10, 20)
+    store = CodeStore(encodec_manifest)
+    frames, fps = 10, store.frame_rate
+    kwargs = dict(seed=7, microstep=3, batch_size=4000, frames=frames, by_duration=True)
+    soft = dict(edge_floor=.5, edge_start_seconds=0.0, edge_end_seconds=.4)
+    assert store.training_descriptors(**kwargs, **soft) == store.training_descriptors(**kwargs, **soft, edge_end_floor=.5)
+    # Hybrid: hard cutoff, then an S-curve from a low floor measured from the cutoff.
+    cut = 3
+    near = lambda picks: np.mean([store.groups[d['group']]['frames']-cut-frames-d['start'] < 5 for d in picks])
+    plain = store.training_descriptors(**kwargs, exclude_end_seconds=cut/fps)
+    hybrid = dict(exclude_end_seconds=cut/fps, edge_end_seconds=.4, edge_end_floor=.02)
+    picks = store.training_descriptors(**kwargs, **hybrid)
+    assert picks == CodeStore(encodec_manifest).training_descriptors(**kwargs, **hybrid)
+    assert all(d['start']+frames+cut <= store.groups[d['group']]['frames'] for d in picks)
+    assert [d['group'] for d in picks] == [d['group'] for d in plain]
+    assert near(picks) < .6*near(plain)
+    for bad in (0.0, 1.5, float('nan')):
+        with pytest.raises(ValueError, match='edge_end_floor'):
+            TrainConfig(edge_end_floor=bad)
+    assert TrainConfig().edge_end_floor is None
+
+
 def test_routine_sample_prompts_come_from_distinct_mid_song_windows(encodec_manifest):
     from src.ar.train import sample_prompt_descriptors
     store = CodeStore(encodec_manifest)
@@ -163,3 +219,14 @@ def test_routine_sample_prompts_come_from_distinct_mid_song_windows(encodec_mani
     assert len({d['group'] for d in picks}) == len(picks) and all(d in songs for d in picks)
     more = sample_prompt_descriptors(store, 10, len(songs)+2)
     assert len(more) == len(songs)+2 and all(d in windows for d in more) and more[:len(songs)] == songs
+
+
+def test_length_cap_is_ignored_only_by_evaluation_codec_comparison():
+    from src.ar.codecs import same_codec_except_length_cap
+    base = {'model': 'encodec_32khz', 'n_codebooks': 4,
+            'encoder_settings': {'max_seconds_after_trim': 1200, 'chunk_seconds': 30}}
+    longer = {**base, 'encoder_settings': {**base['encoder_settings'], 'max_seconds_after_trim': 3600.0}}
+    other = {**base, 'encoder_settings': {**base['encoder_settings'], 'chunk_seconds': 10}}
+    assert base != longer and same_codec_except_length_cap(base, longer)
+    assert not same_codec_except_length_cap(base, other)
+    assert not same_codec_except_length_cap(base, {**base, 'n_codebooks': 8})

@@ -1,6 +1,8 @@
 --extra-index-url https://download.pytorch.org/whl/cu130
 torch==2.13.0+cu130
 torchaudio==2.11.0+cu130
+# Optional: needed only for `src.ar.train --compile` on Windows.
+triton-windows==3.9.0.post30
 numpy==2.4.6
 descript-audio-codec==1.0.0
 soundfile==0.14.0

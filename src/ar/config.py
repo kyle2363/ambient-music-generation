@@ -20,6 +20,9 @@ class ModelConfig:
     rope_theta: float = 10000.0
     # Codec frame rate (75 = DAC-24k, 50 = EnCodec-32k). Older checkpoints omit it.
     frame_rate: int = 75
+    # V4 step 1: bucketed time-since-start / time-to-end embeddings. Older
+    # checkpoints omit it and load as unconditional models.
+    time_conditioning: bool = False
 
     def __post_init__(self):
         for key in ('n_codebooks', 'vocab_size', 'd_model', 'n_layers', 'n_heads',
@@ -31,6 +34,8 @@ class ModelConfig:
             raise ValueError('Model width / query heads / KV heads must divide evenly')
         if (self.d_model // self.n_heads) % 2:
             raise ValueError('RoPE head width must be even')
+        if not isinstance(self.time_conditioning, bool):
+            raise ValueError('time_conditioning must be a boolean')
         if not 0 <= self.dropout < 1 or not math.isfinite(self.rope_theta) or self.rope_theta <= 0:
             raise ValueError('Invalid dropout or RoPE theta')
 
@@ -87,6 +92,20 @@ class TrainConfig:
     edge_floor: float = 1.0
     edge_start_seconds: float = 0.0
     edge_end_seconds: float = 0.0
+    # Hard cutoff: no training crop reaches the last exclude_end_seconds of its
+    # recording, and recordings too short for a full crop before the cutoff are
+    # never drawn. 0 is off and reproduces the schedule exactly. Validation is
+    # unchanged, so it still includes track endings.
+    exclude_end_seconds: float = 0.0
+    # Floor of the end ramp alone (None: edge_floor). With exclude_end_seconds
+    # this gives the hybrid: nothing in the last exclude_end_seconds, then an
+    # S-curve rising from edge_end_floor to 1 over the edge_end_seconds before it.
+    edge_end_floor: float | None = None
+    # Explicit warm start: a fresh run (new out_dir, fresh optimizer, step 0)
+    # whose weights are copied from this checkpoint. The checkpoint must match
+    # this config's model, the cache codec and the dataset fingerprint exactly.
+    # Crop length and optimizer settings may differ. None is a random init.
+    init_from: str | None = None
 
     def __post_init__(self):
         for key in ('batch_size', 'grad_accum', 'max_steps', 'eval_every', 'save_every', 'eval_windows'):
@@ -110,6 +129,11 @@ class TrainConfig:
         if not all(math.isfinite(x) for x in edges) or not 0 < self.edge_floor <= 1 \
                 or self.edge_start_seconds < 0 or self.edge_end_seconds < 0:
             raise ValueError('edge_floor must be in (0, 1] and edge ramps non-negative')
+        if not math.isfinite(self.exclude_end_seconds) or self.exclude_end_seconds < 0:
+            raise ValueError('exclude_end_seconds must be finite and non-negative')
+        if self.edge_end_floor is not None and (not math.isfinite(self.edge_end_floor)
+                                                or not 0 < self.edge_end_floor <= 1):
+            raise ValueError('edge_end_floor must be in (0, 1] when set')
         check_model_codec(self.model)
 
     @classmethod

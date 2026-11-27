@@ -1,0 +1,24 @@
+archive_folder,audio_files
+ar_encodec,124
+ar_encodec_v2,68
+ar_encodec_v3,138
+ar_v3r,80
+ar_v3r_30s,40
+ar_v4_large,40
+ar_v4a_a,80
+ar_v4a_a2,80
+ar_v4a_b,80
+ar_v4a_c,80
+ar_v4a_d,80
+harness,3720
+ld_v1_base,35
+ld_v1_base_60s,15
+ld_v1_deep_60s,15
+ld_v1_small,32
+ld_v1_wide_60s,14
+ld_vae_recon,50
+legacy bench,25
+legacy results,2
+loudness_review,28
+oscar,20
+work,3

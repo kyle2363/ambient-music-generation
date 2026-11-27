@@ -13,7 +13,7 @@ import torch
 
 from .checkpoint import load_model, restore_rng, save_checkpoint
 from .config import TrainConfig
-from .data import CodeStore, atomic_json
+from .data import CodeStore, atomic_json, file_hash
 from .model import AudioAR
 from .pattern import delayed_pattern, masked_metrics
 
@@ -32,12 +32,17 @@ def optimizer_for(model, config):
         (matrix if parameter.ndim >= 2 else other).append(parameter)
     return torch.optim.AdamW([{'params': matrix, 'weight_decay': config.weight_decay},
                               {'params': other, 'weight_decay': 0.0}],
-                             lr=config.lr, betas=(.9, .95))
+                             lr=config.lr, betas=(.9, .95),
+                             fused=True if next(model.parameters()).is_cuda else None)
 
 
-def predict_batch(model, codes, lengths):
+def predict_batch(model, codes, lengths, store=None, descriptors=None):
     sequence, mask = delayed_pattern(codes, lengths, model.config.vocab_size)
-    return masked_metrics(model(sequence[:, :-1]), sequence[:, 1:], mask[:, 1:])
+    time = None
+    if model.config.time_conditioning:
+        from .conditioning import batch_buckets
+        time = batch_buckets(store, descriptors, sequence.size(1)-1, device=codes.device)
+    return masked_metrics(model(sequence[:, :-1], time_buckets=time), sequence[:, 1:], mask[:, 1:])
 
 
 @torch.inference_mode()
@@ -51,10 +56,11 @@ def evaluate(model, store, descriptors, frames, *, batch_size=4, bf16=False, uni
     base_ce = torch.zeros_like(total_ce)
     try:
         for start in range(0, len(descriptors), batch_size):
-            codes, lengths = store.batch(descriptors[start:start+batch_size], frames)
+            chunk = descriptors[start:start+batch_size]
+            codes, lengths = store.batch(chunk, frames)
             codes, lengths = codes.to(device), lengths.to(device)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16 and device.type == 'cuda'):
-                _, per_cb, correct, counts = predict_batch(model, codes, lengths)
+                _, per_cb, correct, counts = predict_batch(model, codes, lengths, store, chunk)
             total_ce += (per_cb.double()*counts).cpu()
             total_correct += correct.cpu()
             total_count += counts.cpu()
@@ -146,7 +152,7 @@ def sample_prompt_descriptors(store, frames, count):
     return [fallback[i % len(fallback)] for i in range(count)]
 
 
-def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
+def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None, compile_model=False,
           max_wall_seconds=None, finalize=True, extend_steps=None):
     """No background training. stop_after/deadline bound smoke and resume checks."""
     if stop_after is not None and stop_after < 1:
@@ -188,7 +194,9 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
         from .config import ModelConfig
         saved_config['model'] = asdict(ModelConfig(**saved_config['model']))
         # Checkpoints from before edge weighting existed trained with it off.
-        for key, value in (('edge_floor', 1.0), ('edge_start_seconds', 0.0), ('edge_end_seconds', 0.0)):
+        # Likewise the end cutoff, added later.
+        for key, value in (('edge_floor', 1.0), ('edge_start_seconds', 0.0), ('edge_end_seconds', 0.0),
+                           ('exclude_end_seconds', 0.0), ('edge_end_floor', None), ('init_from', None)):
             saved_config.setdefault(key, value)
         saved_config.pop('out_dir', None)
         requested.pop('out_dir', None)
@@ -211,6 +219,20 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
         candidates = [c for c in checkpoint.get('best_candidates', []) if Path(c['path']).is_file()]
         run_id = checkpoint.get('run_id') or run_id
         restore_rng(checkpoint['rng'])
+    elif config.init_from:
+        source, payload = load_model(config.init_from, device=device, dataset_fingerprint=store.fingerprint)
+        if payload['codec'] != store.manifest['codec']:
+            raise ValueError('Warm-start checkpoint and cache codec metadata disagree')
+        from dataclasses import asdict
+        from .config import ModelConfig
+        if asdict(ModelConfig(**payload['model_config'])) != asdict(config.model):
+            raise ValueError('Warm start requires the identical model configuration')
+        model.load_state_dict(source.state_dict(), strict=True)
+        del source
+        atomic_json(out/'init_from.json', {'path': str(Path(config.init_from).resolve()),
+                                           'sha256': file_hash(config.init_from), 'step': payload['step'],
+                                           'run_id': payload.get('run_id'),
+                                           'train_config': payload['train_config']})
     atomic_json(out/'config.json', config.to_dict())
     eval_descriptors = store.evaluation_descriptors('val', frames)[:config.eval_windows]
     started = time.perf_counter()
@@ -229,6 +251,8 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
         print(f'Initial validation CE {baseline["ce"]:.4f}; unigram CE {baseline["unigram_ce"]:.4f}', flush=True)
     limit = min(config.max_steps, step+stop_after) if stop_after else config.max_steps
     model.train()
+    # Checkpoints, evaluation and sampling keep using the eager module (no _orig_mod keys).
+    train_model = torch.compile(model) if compile_model else model
     try:
         while step < limit:
             if max_wall_seconds and time.perf_counter()-started >= max_wall_seconds:
@@ -245,11 +269,12 @@ def train(config: TrainConfig, *, device='cpu', resume=None, stop_after=None,
                     batch_size=config.batch_size, frames=frames, fixed_groups=config.fixed_train_groups,
                     fixed_start=config.fixed_start_frame, by_duration=config.sample_by_duration,
                     edge_floor=config.edge_floor, edge_start_seconds=config.edge_start_seconds,
-                    edge_end_seconds=config.edge_end_seconds)
+                    edge_end_seconds=config.edge_end_seconds,
+                    exclude_end_seconds=config.exclude_end_seconds, edge_end_floor=config.edge_end_floor)
                 codes, lengths = store.batch(descriptors, frames)
                 codes, lengths = codes.to(device), lengths.to(device)
                 with torch.autocast(device.type, dtype=torch.bfloat16, enabled=config.bf16 and device.type == 'cuda'):
-                    loss, per_cb, correct, counts = predict_batch(model, codes, lengths)
+                    loss, per_cb, correct, counts = predict_batch(train_model, codes, lengths, store, descriptors)
                 if not torch.isfinite(loss):
                     raise FloatingPointError('Nonfinite loss; weights were not updated')
                 (loss/config.grad_accum).backward()
@@ -345,10 +370,11 @@ def main():
     parser.add_argument('--extend-steps', type=int, help='Explicitly extend a resumed run by N updates; cosine schedule uses the new total')
     parser.add_argument('--stop-after', type=int, help='Bound this invocation to N additional optimizer updates')
     parser.add_argument('--max-wall-seconds', type=float, help='Stop at an optimizer boundary after this wall-time budget')
+    parser.add_argument('--compile', action='store_true', help='torch.compile the training forward (needs triton; eval/sampling stay eager)')
     parser.add_argument('--no-finalize', action='store_true', help='Skip full-validation candidate selection in bounded checks')
     args = parser.parse_args()
     result = train(TrainConfig.load(args.config), device=args.device, resume=args.resume,
-                   stop_after=args.stop_after, max_wall_seconds=args.max_wall_seconds, finalize=not args.no_finalize, extend_steps=args.extend_steps)
+                   stop_after=args.stop_after, compile_model=args.compile, max_wall_seconds=args.max_wall_seconds, finalize=not args.no_finalize, extend_steps=args.extend_steps)
     print(json.dumps(result, indent=2))
 
 

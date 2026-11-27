@@ -8,8 +8,11 @@ cannot be decoded, or is under 2 s after trimming, is recorded in
 songs/<stem>.skip.json and left out instead of stopping the job. Each recording
 is decoded, mixed to mono, resampled to 32 kHz and 40 dB edge-trimmed, then:
 
-* capped to its first MAX_MINUTES minutes (hour-long loops and mixes no longer
-  dominate duration-weighted sampling);
+* capped to its first --max-minutes minutes (default MAX_MINUTES; hour-long loops
+  and mixes no longer dominate duration-weighted sampling). --cap-overrides names
+  a JSON file {"file name": minutes} giving individual recordings their own cap
+  (e.g. loops kept short while the general cap is raised). Changing either only
+  re-encodes the recordings whose kept length actually changes;
 * raised toward TARGET_LUFS integrated (ITU-R BS.1770) if quieter, by at most
   MAX_GAIN_DB and only as far as the 4x-oversampled true peak stays at or below
   TRUE_PEAK_DBTP. Boost-only: nothing is ever turned down, and no limiter or
@@ -40,6 +43,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 import numpy as np
@@ -177,7 +181,7 @@ def load_mono(path):
     return torchaudio.functional.resample(waveform, int(sr), SAMPLE_RATE), int(sr), loader
 
 
-def preprocess(path, max_seconds=MAX_MINUTES*60):
+def preprocess(path, max_seconds=None):
     """Decode a recording -> float32 [1, samples] at 32 kHz: trimmed, capped, loudness-normalized."""
     import librosa
     waveform, sr, loader = load_mono(path)
@@ -188,7 +192,7 @@ def preprocess(path, max_seconds=MAX_MINUTES*60):
     if waveform.size(-1) < 2*SAMPLE_RATE:
         raise ValueError(f'Recording too short after trimming: {path}')
     trimmed = int(waveform.size(-1))
-    waveform = waveform[:, :int(max_seconds*SAMPLE_RATE)]
+    waveform = waveform[:, :int((max_seconds or MAX_MINUTES*60)*SAMPLE_RATE)]
     waveform, loudness = normalize_loudness(waveform)
     return waveform, {'path': str(path), 'source_sample_rate': sr, 'loader': loader,
                       'trim_samples': [int(x) for x in bounds], 'trimmed_samples': trimmed,
@@ -225,7 +229,26 @@ def discover_new_sources(audio_dir, known_paths, taken_stems=()):
     return found
 
 
-def make_plan(base_manifest, weights, device, limit=None, audio_dir='train_data'):
+def read_cap_overrides(path):
+    """{"file name": minutes} JSON -> {lower-cased file name: seconds}."""
+    if not path:
+        return {}
+    values = read_json(path)
+    if not isinstance(values, dict) or not all(isinstance(v, (int, float)) and v > 0 for v in values.values()):
+        raise ValueError(f'{path} must map file names to positive minutes')
+    return {str(name).lower(): float(minutes)*60 for name, minutes in values.items()}
+
+
+def cap_matches(provenance, max_seconds):
+    """Whether a finished recording was cut at the cap now requested. Uncapped
+    recordings shorter than both caps match either way, so they are never redone."""
+    trimmed = provenance.get('trimmed_samples')
+    return (max_seconds is None or trimmed is None
+            or provenance['samples'] == min(trimmed, int(max_seconds*SAMPLE_RATE)))
+
+
+def make_plan(base_manifest, weights, device, limit=None, audio_dir='train_data', max_minutes=MAX_MINUTES,
+              cap_overrides=None):
     base = CodeStore(base_manifest, verify_hashes=False)
     index = read_json(base.manifest['cache_index'])
     artists = read_json(Path(base.manifest['cache_index']).parent/'artist_map.json')
@@ -240,8 +263,15 @@ def make_plan(base_manifest, weights, device, limit=None, audio_dir='train_data'
         sources += discover_new_sources(audio_dir, [s['path'] for s in sources], [s['stem'] for s in sources])
     sources.sort(key=lambda s: s['stem'])
     split_of = assign_family_splits(sources, [g['stems'] for g in base.groups.values()])
+    overrides, used = dict(cap_overrides or {}), set()
     for s in sources:
         s['split'] = split_of[s['stem']]
+        name = Path(str(s['path']).replace(chr(92), '/')).name.lower()
+        s['max_seconds'] = overrides.get(name, max_minutes*60)
+        used.add(name)
+    unused = sorted(set(overrides) - used)
+    if unused:
+        print(f'Warning: {len(unused)} cap override(s) match no recording: {unused[:5]}', file=sys.stderr, flush=True)
     if limit:  # bounded smoke subset: keep all three splits represented
         by_split = {k: [s for s in sources if s['split'] == k] for k in ('train', 'val', 'test')}
         train = max(1, limit-4)
@@ -249,7 +279,8 @@ def make_plan(base_manifest, weights, device, limit=None, audio_dir='train_data'
         old = [s for s in by_split['train'] if s['origin'] != 'audio_dir'][:train-len(added)]
         sources = sorted(old+added, key=lambda s: s['stem']) + by_split['val'][:2] + by_split['test'][:2]
     codec = {**codec_geometry(4, ENCODEC), 'weights_sha256': file_hash(weights),
-             'encoding_provenance': 'encodec_source_reencode_v2', 'encoder_settings': SETTINGS,
+             'encoding_provenance': 'encodec_source_reencode_v2',
+             'encoder_settings': {**SETTINGS, 'max_seconds_after_trim': max_minutes*60},
              'encoder_runtime': {'torch': str(torch.__version__), 'device': device}}
     plan = {'format_version': 2, 'base_manifest_fingerprint': base.fingerprint, 'codec': codec,
             'audio_dir': str(Path(audio_dir).resolve()) if audio_dir else None,
@@ -315,14 +346,17 @@ def skip_record(out, stem, source_path=None):
     return record if source_path is None or path_key(record['path']) == path_key(source_path) else None
 
 
-def done_record(out, stem, source_path=None):
+def done_record(out, stem, source_path=None, max_seconds=None):
     """Finished output for stem, or None. An output made from a different source
-    path (stale after files were moved/renamed) is treated as not done."""
+    path (stale after files were moved/renamed), or cut at a different length cap
+    than `max_seconds`, is treated as not done."""
     record_path, array_path = out/'songs'/f'{stem}.json', out/'songs'/f'{stem}.npy'
     if not record_path.exists() or not array_path.exists():
         return None
     record = read_json(record_path)
     if source_path is not None and path_key(record['provenance']['path']) != path_key(source_path):
+        return None
+    if not cap_matches(record['provenance'], max_seconds):
         return None
     if file_hash(array_path) != record['sha256']:
         raise ValueError(f'Encoded recording changed on disk: {array_path}')
@@ -348,9 +382,12 @@ def encode_waveform(codec, waveform, batch_chunks=8):
 
 
 def encoding_identity(plan):
-    """Everything that determines a recording's codes. Sources and split settings
-    are excluded: they only matter at assembly, so they may change between runs."""
-    settings = {k: v for k, v in plan['codec'].get('encoder_settings', {}).items() if k != 'splits'}
+    """Everything that determines a recording's codes, apart from its length cap.
+    Sources and split settings are excluded: they only matter at assembly, so they
+    may change between runs. The cap is excluded because each finished recording
+    is checked against its own cap (done_record) and redone only if that differs."""
+    settings = {k: v for k, v in plan['codec'].get('encoder_settings', {}).items()
+                if k not in ('splits', 'max_seconds_after_trim')}
     return {'codec': {**plan['codec'], 'encoder_settings': settings},
             'base_manifest_fingerprint': plan.get('base_manifest_fingerprint')}
 
@@ -376,7 +413,7 @@ def assemble(out, plan, weights):
     songs, artist_map, splits, hashes, skipped, offset = [], {}, {}, {}, [], 0
     with (out/'cache.bin.tmp').open('wb') as handle:
         for source in plan['sources']:
-            record = done_record(out, source['stem'], source['path'])
+            record = done_record(out, source['stem'], source['path'], source.get('max_seconds'))
             if record is None:
                 skipped.append({'stem': source['stem'], 'path': source['path'],
                                 'error': skip_record(out, source['stem'], source['path'])['error']})
@@ -406,10 +443,15 @@ def assemble(out, plan, weights):
     return summary
 
 
+def pending_sources(out, plan):
+    return [s for s in plan['sources'] if done_record(out, s['stem'], s['path'], s.get('max_seconds')) is None
+            and skip_record(out, s['stem'], s['path']) is None]
+
+
 def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4, stop_after=None,
-                  audio_dir='train_data'):
+                  audio_dir='train_data', max_minutes=MAX_MINUTES, cap_overrides=None):
     weights = default_codec_weights(ENCODEC)
-    plan = make_plan(base_manifest, weights, device, limit, audio_dir)
+    plan = make_plan(base_manifest, weights, device, limit, audio_dir, max_minutes, cap_overrides)
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     with writer_lock(out), encoder_precision():
@@ -428,8 +470,7 @@ def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4
         else:
             atomic_json(job, plan)
         (out/'songs').mkdir(exist_ok=True)
-        todo = [s for s in plan['sources']
-                if done_record(out, s['stem'], s['path']) is None and skip_record(out, s['stem'], s['path']) is None]
+        todo = pending_sources(out, plan)
         print(f'{len(plan["sources"])-len(todo)}/{len(plan["sources"])} recordings already encoded or skipped; '
               f'{len(todo)} to go', flush=True)
         codec = EncodecCodec(plan['codec'], device=device, weights=weights) if todo else None
@@ -440,7 +481,7 @@ def encode_corpus(base_manifest, out_dir, *, device='cpu', limit=None, workers=4
             for i, source in enumerate(todo):
                 for ahead in todo[i:i+workers*2]:
                     if ahead['stem'] not in pending:
-                        pending[ahead['stem']] = pool.submit(preprocess, ahead['path'])
+                        pending[ahead['stem']] = pool.submit(preprocess, ahead['path'], ahead.get('max_seconds'))
                 try:
                     waveform, provenance = pending.pop(source['stem']).result()
                 except Exception as exc:  # unreadable/too-short source: record and continue
@@ -480,23 +521,32 @@ def main():
     parser.add_argument('--limit', type=int, help='Encode a small subset (smoke test); use its own --out-dir')
     parser.add_argument('--workers', type=int, default=4, help='Audio decode threads')
     parser.add_argument('--stop-after', type=int, help='Stop after N recordings this run (resume later)')
+    parser.add_argument('--max-minutes', type=float, default=MAX_MINUTES,
+                        help='Keep at most this many minutes of each recording; changing it re-encodes only '
+                             'recordings whose kept length changes')
+    parser.add_argument('--cap-overrides', help='JSON {"file name": minutes}: per-recording caps')
     parser.add_argument('--plan-only', action='store_true', help='Print the split/family summary; encode nothing')
     args = parser.parse_args()
     torch.set_num_threads(4)
+    overrides = read_cap_overrides(args.cap_overrides)
     if args.plan_only:
         plan = make_plan(args.base_manifest, default_codec_weights(ENCODEC), args.device, args.limit,
-                         args.audio_dir or None)
+                         args.audio_dir or None, args.max_minutes, overrides)
+        todo = pending_sources(Path(args.out_dir).resolve(), plan)
         counts = {k: sum(s['split'] == k for s in plan['sources']) for k in ('train', 'val', 'test')}
         families = len({family_key(s['path']) for s in plan['sources']})
         new = [s for s in plan['sources'] if s.get('origin') == 'audio_dir']
         print(json.dumps({'recordings': len(plan['sources']), 'new_from_audio_dir': len(new),
                           'new_by_split': {k: sum(s['split'] == k for s in new) for k in ('train', 'val', 'test')},
-                          'title_families': families, 'splits': counts,
+                          'title_families': families, 'splits': counts, 'max_minutes': args.max_minutes,
+                          'cap_overrides': sum(s['max_seconds'] != args.max_minutes*60 for s in plan['sources']),
+                          'to_encode': len(todo),
                           'fingerprint': plan['fingerprint']}, indent=2))
         return
     try:
         result = encode_corpus(args.base_manifest, args.out_dir, device=args.device, limit=args.limit,
-                               workers=args.workers, stop_after=args.stop_after, audio_dir=args.audio_dir or None)
+                               workers=args.workers, stop_after=args.stop_after, audio_dir=args.audio_dir or None,
+                               max_minutes=args.max_minutes, cap_overrides=overrides)
     except KeyboardInterrupt:
         print('\nStopped. Finished recordings are saved; rerun the same command to resume.', flush=True)
         raise SystemExit(130)

@@ -42,6 +42,18 @@ def validate_codec_metadata(metadata):
     return expected['n_codebooks']
 
 
+def same_codec_except_length_cap(a, b):
+    """Evaluation-only codec comparison: everything must match except the corpus
+    length cap (max_seconds_after_trim), which is outside the encoding job identity."""
+    def strip(m):
+        m = dict(m)
+        settings = dict(m.get('encoder_settings') or {})
+        settings.pop('max_seconds_after_trim', None)
+        m['encoder_settings'] = settings
+        return m
+    return strip(a) == strip(b)
+
+
 def default_codec_weights(model=DAC):
     if model == DAC:
         return Path.home()/'.cache/descript/dac/weights_24khz_8kbps_0.0.4.pth'

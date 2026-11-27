@@ -1,0 +1,6 @@
+# Optional: Stable Audio Open VAE (latent-diffusion side test), encode/decode only.
+# Never imported by a trainer. Pinned with uv --exclude-newer 2026-10-20.
+-r ar-codec-review.txt
+diffusers==0.41.0
+importlib-metadata==9.0.1
+zipp==4.1.1

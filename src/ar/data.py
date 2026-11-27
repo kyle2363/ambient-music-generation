@@ -202,16 +202,18 @@ def prepare_manifest(cache_dir, out, *, codec_weights=None, seed=42, split_from=
     return manifest
 
 
-def edge_weight(before_seconds, after_seconds, floor, start_seconds, end_seconds):
+def edge_weight(before_seconds, after_seconds, floor, start_seconds, end_seconds, end_floor=None):
     """Acceptance weight of a crop with `before_seconds` of song before it and
     `after_seconds` after it: smoothstep ramps from `floor` at an edge to 1 once
-    the crop is `start_seconds`/`end_seconds` away from that edge."""
-    def ramp(distance, width):
+    the crop is `start_seconds`/`end_seconds` away from that edge. `end_floor`
+    sets a different floor for the end ramp (default: `floor`)."""
+    def ramp(distance, width, low):
         if width <= 0:
             return 1.0
         t = min(1.0, max(0.0, distance/width))
-        return floor + (1-floor)*t*t*(3-2*t)
-    return ramp(before_seconds, start_seconds)*ramp(after_seconds, end_seconds)
+        return low + (1-low)*t*t*(3-2*t)
+    return (ramp(before_seconds, start_seconds, floor) *
+            ramp(after_seconds, end_seconds, floor if end_floor is None else end_floor))
 
 
 class CodeStore:
@@ -274,15 +276,36 @@ class CodeStore:
 
     def training_descriptors(self, *, seed, microstep, batch_size, frames,
                              fixed_groups=0, fixed_start=750, by_duration=False,
-                             edge_floor=1.0, edge_start_seconds=0.0, edge_end_seconds=0.0):
+                             edge_floor=1.0, edge_start_seconds=0.0, edge_end_seconds=0.0,
+                             exclude_end_seconds=0.0, edge_end_floor=None):
         """by_duration picks a source with probability proportional to its length,
         so every minute of audio is equally likely (default: uniform per source).
         edge_floor < 1 softly down-weights crop starts near the song edges (see
-        edge_weight); the source choice is unchanged, only the position within it."""
+        edge_weight); the source choice is unchanged, only the position within it.
+        exclude_end_seconds > 0 is a hard cutoff: no crop reaches the last that
+        many seconds of its recording, and recordings too short to hold one full
+        crop before the cutoff are never drawn. Edge weighting then measures the
+        end distance from the cutoff. Zero reproduces the schedule exactly.
+        edge_end_floor gives the end ramp its own floor (None: edge_floor), so a
+        hard cutoff can be followed by an S-curve that starts near zero."""
         ids = self.manifest['splits']['train']
-        if by_duration and not hasattr(self, '_duration_cdf'):
-            import itertools
-            self._duration_cdf = list(itertools.accumulate(self.groups[g]['frames'] for g in ids))
+        cut = round(exclude_end_seconds*self.frame_rate)
+        if cut < 0:
+            raise ValueError('exclude_end_seconds cannot be negative')
+        if cut and not fixed_groups:
+            cache = self.__dict__.setdefault('_eligible', {})
+            if (frames, cut) not in cache:
+                import itertools
+                eligible = [g for g in ids if self.groups[g]['frames'] >= frames+cut]
+                if not eligible:
+                    raise ValueError('No training recording is long enough for a crop before the end cutoff')
+                cache[frames, cut] = (eligible, list(itertools.accumulate(self.groups[g]['frames'] for g in eligible)))
+            ids, duration_cdf = cache[frames, cut]
+        elif by_duration:
+            if not hasattr(self, '_duration_cdf'):
+                import itertools
+                self._duration_cdf = list(itertools.accumulate(self.groups[g]['frames'] for g in ids))
+            duration_cdf = self._duration_cdf
         fixed = sorted(ids)[:fixed_groups] if fixed_groups else None
         if fixed_groups > len(ids):
             raise ValueError('Too many fixed groups requested')
@@ -296,18 +319,18 @@ class CodeStore:
                 rng = random.Random(int.from_bytes(digest, 'little'))
                 if by_duration:
                     import bisect
-                    position = rng.random()*self._duration_cdf[-1]
-                    group_id = ids[bisect.bisect_right(self._duration_cdf, position)]
+                    position = rng.random()*duration_cdf[-1]
+                    group_id = ids[bisect.bisect_right(duration_cdf, position)]
                 else:
                     group_id = rng.choice(ids)
-                last = max(0, self.groups[group_id]['frames']-frames)
+                last = max(0, self.groups[group_id]['frames']-frames-cut)
                 start = rng.randint(0, last)
-                if edge_floor < 1 and last > 0:
+                if (edge_floor < 1 or (edge_end_floor is not None and edge_end_floor < 1)) and last > 0:
                     # Rejection sampling with the slot's own RNG: deterministic, and
                     # the accept test never runs when the feature is off.
                     for _ in range(10000):
                         weight = edge_weight(start/self.frame_rate, (last-start)/self.frame_rate,
-                                             edge_floor, edge_start_seconds, edge_end_seconds)
+                                             edge_floor, edge_start_seconds, edge_end_seconds, edge_end_floor)
                         if rng.random() < weight:
                             break
                         start = rng.randint(0, last)
@@ -319,7 +342,7 @@ class CodeStore:
                 variant = variant_rng.randrange(len(variants)+1)
                 if variant:
                     descriptor['variant'] = variant
-                    descriptor['start'] = variant_rng.randint(0, max(0, variants[variant-1]['frames']-frames))
+                    descriptor['start'] = variant_rng.randint(0, max(0, variants[variant-1]['frames']-frames-cut))
             result.append(descriptor)
         return result
 

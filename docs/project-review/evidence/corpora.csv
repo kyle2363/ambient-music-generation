@@ -1,0 +1,5 @@
+manifest,fingerprint,frames,frame_rate,cache_hours,train_ids,val_ids,test_ids
+data/encodec_corpus/manifest.json,beaf888a4617be35739912b051551fa63927fd09f3d5936ad7bab1c36d0a02ba,32633227,50,181.3,2575,144,131
+data/encodec_corpus_v2/manifest.json,c70a34932c517a2653a9af6206beaadb51f1660aa07f4c0ff480b251008c6686,91132462,50,506.29,8958,536,489
+data/sao_latents_v1/manifest.json,ad3e9f8e3baf97439275816420be461e52e8352406951f6812ea64950de51b16,38881399,21.533203125,501.57,8958,536,489
+data/sao_latents_v1/manifest_ld217_clean_val.json,0a06c36aa5cca9ca978fd96f4f58357d74a7d660b21d4f755315a96ec7121503,38881399,21.533203125,501.57,8958,517,489

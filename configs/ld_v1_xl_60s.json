@@ -1,0 +1,28 @@
+{
+  "model": {
+    "latent_dim": 64,
+    "d_model": 1024,
+    "n_layers": 19,
+    "n_heads": 16,
+    "ff_hidden": 3072
+  },
+  "manifest": "data/sao_latents_v1/manifest_ld217_clean_val.json",
+  "out_dir": "runs/ld_v1_xl_60s",
+  "frames": 1292,
+  "batch_size": 16,
+  "max_steps": 24000,
+  "warmup_steps": 1000,
+  "lr": 0.00015,
+  "min_lr": 1.5e-05,
+  "weight_decay": 0.01,
+  "grad_clip": 1.0,
+  "ema_decay": 0.999,
+  "prefix_probability": 0.5,
+  "prefix_max_fraction": 0.5,
+  "seed": 45,
+  "bf16": true,
+  "eval_every": 1000,
+  "save_every": 500,
+  "snapshot_every": 8000,
+  "eval_windows": 64
+}

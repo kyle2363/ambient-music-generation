@@ -1,5 +1,6 @@
 """Corpus v2 preprocessing: song families/splits, duration cap and loudness normalization.
 CPU only; no codec weights are loaded."""
+import json
 import math
 from pathlib import Path
 
@@ -170,7 +171,7 @@ def test_encode_corpus_skips_bad_sources_and_reconciles_duplicates(tmp_path, mon
     plan['fingerprint'] = fingerprint(plan)
     amplitude = {'s0': .1, 's1': .2, 's2': .3, 's3': .4, 's4': .5, 'dup': .1}   # 'dup' copies s0's audio
 
-    def fake_preprocess(path):
+    def fake_preprocess(path, max_seconds=None):
         stem = Path(path).stem
         if stem == 'bad':
             raise ValueError('Recording too short after trimming')
@@ -222,7 +223,7 @@ def test_resume_reuses_finished_recordings_after_sources_are_added(tmp_path, mon
         plan = {'format_version': 2, 'codec': codec, 'base_manifest_fingerprint': 'b', 'sources': srcs}
         return {**plan, 'fingerprint': fingerprint(plan)}
     calls = []
-    def fake_preprocess(path):
+    def fake_preprocess(path, max_seconds=None):
         calls.append(Path(path).stem)
         return torch.full((1, SAMPLE_RATE), .01*len(calls)), {'path': str(path), 'samples': SAMPLE_RATE,
                                                               'capped': False, 'loudness': {'gain_db': 0.}}
@@ -243,3 +244,66 @@ def test_resume_reuses_finished_recordings_after_sources_are_added(tmp_path, mon
     current['plan'] = {**other, 'fingerprint': fingerprint({k: v for k, v in other.items() if k != 'fingerprint'})}
     with pytest.raises(ValueError, match='Encoder settings'):
         encode.encode_corpus('unused', out, workers=1)
+
+
+def test_changing_the_cap_reencodes_only_recordings_whose_length_changes(tmp_path, monkeypatch):
+    from src.ar.data import fingerprint
+    weights = tmp_path/'weights.safetensors'
+    weights.write_bytes(b'fake')
+    seconds = {'a': 3, 'b': 3, 'c': 8, 'd': 12, 'loop': 12}             # trimmed source lengths
+    def plan_for(cap, overrides=None):
+        codec = {**encode.codec_geometry(4, encode.ENCODEC), 'weights_sha256': encode.file_hash(weights),
+                 'encoder_settings': {**encode.SETTINGS, 'max_seconds_after_trim': cap}}
+        srcs = []
+        for i, stem in enumerate(seconds):
+            path = tmp_path/f'{stem}.wav'
+            path.write_bytes(stem.encode())
+            srcs.append({'stem': stem, 'source_id': stem, 'path': str(path), 'artists': [], 'origin': 'inventory',
+                         'split': ['train', 'train', 'val', 'test', 'train'][i],
+                         'max_seconds': (overrides or {}).get(stem, cap)})
+        plan = {'format_version': 2, 'codec': codec, 'base_manifest_fingerprint': 'b', 'sources': srcs}
+        return {**plan, 'fingerprint': fingerprint(plan)}
+    calls = []
+    def fake_preprocess(path, max_seconds=None):
+        stem = Path(path).stem
+        calls.append(stem)
+        trimmed = seconds[stem]*SAMPLE_RATE
+        samples = min(trimmed, int(max_seconds*SAMPLE_RATE))
+        return torch.full((1, samples), .01*(1+list(seconds).index(stem))), {
+            'path': str(path), 'trimmed_samples': trimmed, 'samples': samples, 'capped': trimmed > samples,
+            'loudness': {'gain_db': 0.}}
+    current = {'plan': plan_for(5)}
+    monkeypatch.setattr(encode, 'make_plan', lambda *a, **k: current['plan'])
+    monkeypatch.setattr(encode, 'default_codec_weights', lambda *_: weights)
+    monkeypatch.setattr(encode, 'EncodecCodec', FakeCodec)
+    monkeypatch.setattr(encode, 'preprocess', fake_preprocess)
+    out = tmp_path/'corpus'
+    def run():
+        import gc; gc.collect()                                          # release the cache memmap (Windows)
+        calls.clear()
+        result = encode.encode_corpus('unused', out, workers=1)
+        frames = {s['stem']: s['T'] for s in json.loads((out/'cache.index.json').read_text())['songs']}
+        return result, sorted(calls), frames
+    result, done, frames = run()
+    assert len(done) == 5 and result['capped_recordings'] == 3 and frames['d'] == 5*50
+    current['plan'] = plan_for(10, {'loop': 5})                          # raise the cap, hold the loop back
+    result, done, frames = run()
+    assert done == ['c', 'd']                                            # a, b uncapped; loop keeps its cap
+    assert frames == {'a': 150, 'b': 150, 'c': 400, 'd': 500, 'loop': 250} and result['capped_recordings'] == 2
+    assert run()[1] == []                                                # rerun: nothing to do
+    current['plan'] = plan_for(5, {'loop': 5})                           # lowering works the same way
+    result, done, frames = run()
+    assert done == ['c', 'd'] and frames['c'] == 250
+
+
+def test_cap_overrides_match_by_file_name(tmp_path):
+    path = tmp_path/'caps.json'
+    path.write_text(json.dumps({'Some LOOP (1 hour loop).opus': 20}), encoding='utf-8')
+    assert encode.read_cap_overrides(path) == {'some loop (1 hour loop).opus': 1200.}
+    assert encode.read_cap_overrides(None) == {}
+    path.write_text(json.dumps({'x.opus': 0}), encoding='utf-8')
+    with pytest.raises(ValueError, match='positive minutes'):
+        encode.read_cap_overrides(path)
+    record = {'trimmed_samples': 100*SAMPLE_RATE, 'samples': 20*SAMPLE_RATE}
+    assert encode.cap_matches(record, 20) and not encode.cap_matches(record, 60)
+    assert encode.cap_matches({'trimmed_samples': 9, 'samples': 9}, 20) and encode.cap_matches({'samples': 9}, 20)

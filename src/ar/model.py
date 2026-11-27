@@ -56,6 +56,8 @@ class Attention(nn.Module):
             k = torch.cat((past[0], k), 2)
             v = torch.cat((past[1], v), 2)
         present = (k, v)
+        # Explicit repeat: Windows builds lack flash attention and the memory-efficient
+        # kernel rejects enable_gqa, which would fall back to the O(T^2) math path.
         repeat = self.cfg.n_heads // self.cfg.n_kv_heads
         kr, vr = k.repeat_interleave(repeat, 1), v.repeat_interleave(repeat, 1)
         mask = None
@@ -95,6 +97,10 @@ class AudioAR(nn.Module):
         self.heads = nn.ModuleList([nn.Linear(config.d_model, config.vocab_size, bias=False)
                                     for _ in range(config.n_codebooks)])
         self.drop = nn.Dropout(config.dropout)
+        if config.time_conditioning:
+            from .conditioning import N_ELAPSED, N_REMAINING
+            self.elapsed_embedding = nn.Embedding(N_ELAPSED, config.d_model)
+            self.remaining_embedding = nn.Embedding(N_REMAINING, config.d_model)
         self.apply(self._initialize)
         for block in self.blocks:
             nn.init.normal_(block.attention.out.weight, std=0.02/math.sqrt(2*config.n_layers))
@@ -106,7 +112,9 @@ class AudioAR(nn.Module):
             nn.init.normal_(module.weight, std=0.02)
 
     def forward(self, tokens: torch.Tensor, cache: KVCache | None = None, *, use_cache=False,
-                input_bias: torch.Tensor | None = None):
+                input_bias: torch.Tensor | None = None, time_buckets=None):
+        """time_buckets: (elapsed, remaining) int64 [batch, steps], required exactly
+        when the model was built with time conditioning."""
         if tokens.ndim != 3 or tokens.size(-1) != self.config.n_codebooks or tokens.dtype != torch.long:
             raise ValueError('Delayed tokens must be int64 [batch, steps, codebooks]')
         position = cache.position if cache else 0
@@ -120,6 +128,15 @@ class AudioAR(nn.Module):
             if input_bias.shape != x.shape or not bool(torch.isfinite(input_bias).all()):
                 raise ValueError('Input conditioning must be finite [batch, steps, width]')
             x = x + input_bias
+        if self.config.time_conditioning:
+            if time_buckets is None:
+                raise ValueError('This model is time-conditioned; time_buckets are required')
+            elapsed, remaining = time_buckets
+            if elapsed.shape != tokens.shape[:2] or remaining.shape != tokens.shape[:2]:
+                raise ValueError('time_buckets must be [batch, steps]')
+            x = x + self.elapsed_embedding(elapsed) + self.remaining_embedding(remaining)
+        elif time_buckets is not None:
+            raise ValueError('time_buckets given to a model without time conditioning')
         x = self.drop(x)
         present = []
         for i, block in enumerate(self.blocks):

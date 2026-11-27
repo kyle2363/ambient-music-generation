@@ -1,5 +1,6 @@
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -114,6 +115,30 @@ def test_explicit_extension(tiny_config, manifest_path, tmp_path):
     assert result['step'] == 6 and result['microstep'] == 12
     saved = read_checkpoint(result['checkpoint'])
     assert saved['train_config']['max_steps'] == 6
+
+
+def test_warm_start_copies_weights_into_fresh_run(tiny_config, manifest_path, tmp_path):
+    base = make_config(tiny_config, manifest_path, tmp_path/'base')
+    source = train(base, finalize=False)['checkpoint']
+    warm = replace(base, out_dir=str(tmp_path/'warm'), seconds=.3, lr=1e-4, init_from=source)
+    first = train(warm, stop_after=1, finalize=False)
+    assert first['step'] == 1
+    records = [json.loads(x) for x in (Path(warm.out_dir)/'metrics.jsonl').read_text().splitlines()]
+    assert records[0]['kind'] == 'initial_validation'
+    # Initial validation scores the copied weights, not a random init.
+    store = CodeStore(manifest_path)
+    copied, _ = load_model(source)
+    frames = math.ceil(warm.seconds*store.frame_rate)
+    expected = evaluate(copied, store, store.evaluation_descriptors('val', frames)[:1], frames,
+                        batch_size=warm.batch_size, bf16=False)
+    assert records[0]['validation']['ce'] == pytest.approx(expected['ce'])
+    info = json.loads((Path(warm.out_dir)/'init_from.json').read_text())
+    assert info['step'] == base.max_steps
+    # The warm-started run resumes like any other run.
+    final = train(warm, resume=first['checkpoint'], finalize=False)
+    assert final['completed'] and read_checkpoint(final['checkpoint'])['train_config']['init_from'] == source
+    with pytest.raises(ValueError, match='identical model configuration'):
+        train(replace(warm, out_dir=str(tmp_path/'bad'), model=replace(warm.model, ff_hidden=48)), finalize=False)
 
 
 def test_codebook_mismatch_fails_before_training(tiny_config, manifest_path, tmp_path):

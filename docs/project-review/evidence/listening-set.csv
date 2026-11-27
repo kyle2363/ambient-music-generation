@@ -1,0 +1,7 @@
+asset,original,original_seconds,sample_rate,channels,excerpt_start_seconds,export_seconds,publication
+ar-early,runs/ar_v4a_d/samples/step_002500/unconditional_00.wav,20.0,32000,1,0,20.0,pending owner review
+ar-late,runs/ar_v4a_d/samples/step_020000/unconditional_00.wav,20.0,32000,1,0,20.0,pending owner review
+ar-oscar,runs/oscar/ar401-30s/samples/uncond_01.wav,30.0,32000,1,0,30.0,pending owner review
+ld-wide,runs/ld_v1_wide_60s/samples_024000/uncond_01.wav,60.0,44100,2,0,30.0,pending owner review
+ld-oscar,runs/oscar/ld383-60s/samples_024000/uncond_01.wav,60.0,44100,2,0,60.0,pending owner review
+ld-continuation,runs/oscar/ld383-60s/samples_024000/prompt_02.wav,60.0,44100,2,9,25.0,pending owner review
