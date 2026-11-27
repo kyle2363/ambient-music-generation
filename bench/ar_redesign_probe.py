@@ -191,7 +191,7 @@ def main():
     mem=np.memmap(ROOT/'data/encoded_cache/cache.bin',dtype=np.int16,mode='r',shape=(meta['frames'],4))
     start=song['offset']+750
     codes=torch.from_numpy(np.array(mem[start:start+300],dtype=np.int64)).unsqueeze(0).cuda()
-    report={'baseline_commit':'c460265','purpose':'Single-clip memorization and train/inference consistency; not generalization or musical-quality evaluation',
+    report={'baseline_commit':'bd1077e','purpose':'Single-clip memorization and train/inference consistency; not generalization or musical-quality evaluation',
             'seed':42,'frames':300,'audio_seconds':4,'song_stem':song['stem'],'song_start_frame':750,
             'torch':torch.__version__,'device':torch.cuda.get_device_name(0),'runs':[]}
     for kind in ('production_flat','corrected_flat','delayed_parallel'):

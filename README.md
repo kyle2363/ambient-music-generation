@@ -231,9 +231,10 @@ adds chosen songs. Its log-mel distances are a rough guide; listening decides.
 The original baseline is tagged `baseline/pre-ar-redesign-2026-11-04`.
 See [the AR redesign plan](docs/ar-redesign/PLAN.md) for the design. The
 `archive/dac-guided-experiments` tag preserves the DAC-4/DAC-8 pilots, prefix-2
-probe, oracle slow-guide experiments and codec comparison. Historical agent
-instructions and older architecture and diffusion notes are in [docs/legacy](docs/legacy/).
+probe, oracle slow-guide experiments and codec comparison. Older architecture
+and diffusion notes are in [docs/legacy](docs/legacy/).
 
 ## License
 
 This project's source code is licensed under the [Apache License 2.0](LICENSE).
+Third-party training material and model weights are subject to their own terms.

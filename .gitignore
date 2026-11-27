@@ -22,6 +22,12 @@ htmlcov/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.pfx
+credentials.json
+secrets.json
+cookies.txt
 
 # Audio collections and encoded data (keep utility source)
 /data/
@@ -62,6 +68,8 @@ events.out.tfevents.*
 *.prof
 
 # Dreamscape research outputs retained locally
+/research/**/*.npy
+/research/**/*.npz
 /research/dreamscape_youtube/*.json
 !/research/dreamscape_youtube/onmyown.json
 /research/dreamscape_youtube/song_urls.txt
