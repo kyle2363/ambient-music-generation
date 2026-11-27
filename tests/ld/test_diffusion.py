@@ -161,6 +161,19 @@ def test_resume_rejects_a_changed_config(tmp_path):
         T.train(config(tmp_path), stop_after=5)
 
 
+def test_generation_rejects_a_replaced_corpus(tmp_path, monkeypatch):
+    from src.ld.generate import main
+    cfg = config(tmp_path)
+    T.train(cfg, stop_after=0)
+    make_store(tmp_path, lengths=(301, 200, 120, 90))
+    out = tmp_path/'samples'
+    monkeypatch.setattr(sys, 'argv', ['generate', '--device', 'cpu', '--checkpoint',
+                                     str(tmp_path/'run'/'last.pt'), '--out', str(out)])
+    with pytest.raises(ValueError, match='corpus differs'):
+        main()
+    assert not out.exists()
+
+
 def test_memorises_one_window(tmp_path):
     """Fits a single window: its loss falls well below the untrained value."""
     store = make_store(tmp_path, lengths=(32, 64, 40), splits=('train', 'val', 'test'))

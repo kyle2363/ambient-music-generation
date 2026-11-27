@@ -53,9 +53,14 @@ def main():
     args = parser.parse_args()
     device = torch.device(args.device)
     model, payload, cfg = model_from_checkpoint(args.checkpoint, device)
+    step = payload['step']
+    corpus_fingerprint = payload['dataset_fingerprint']
+    del payload
     store = LatentStore(cfg.manifest)
+    if store.fingerprint != corpus_fingerprint:
+        raise ValueError('Latent corpus differs from the one used to train this checkpoint')
     rate = store.manifest['frame_rate']
-    out = Path(args.out or Path(args.checkpoint).parent/f'samples_{payload["step"]:06d}')
+    out = Path(args.out or Path(args.checkpoint).parent/f'samples_{step:06d}')
     out.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator().manual_seed(args.seed)
     dtype = torch.bfloat16 if device.type == 'cuda' else None
@@ -90,7 +95,7 @@ def main():
         if not name.endswith('_real'):                     # scaled latents for src.ld.memorisation
             np.save(out/f'{name}.npy', latents.float().cpu().numpy().astype(np.float16))
         index.append({'file': f'{name}.wav', 'group': group, 'peak': round(peak, 3)})
-    (out/'index.json').write_text(json.dumps({'checkpoint': str(args.checkpoint), 'step': payload['step'],
+    (out/'index.json').write_text(json.dumps({'checkpoint': str(args.checkpoint), 'step': step,
                                               'steps': args.steps, 'prompt_seconds': args.prompt_seconds,
                                               'long_seconds': args.long_seconds if args.long else None,
                                               'context_seconds': args.context_seconds if args.long else None,

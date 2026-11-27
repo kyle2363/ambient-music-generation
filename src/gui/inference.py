@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -15,11 +14,10 @@ from ..generate import generate_audio, sample_diffusion, decode_from_z
 from ..train import TrainConfig
 
 
-# Checkpoints from train.py pickle TrainConfig as __main__.TrainConfig.
-# Allow it through PyTorch's weights_only unpickler.
-torch.serialization.add_safe_globals([(TrainConfig, "__main__.TrainConfig"), TrainConfig])
-# Also inject into __main__ so find_class can resolve it.
-setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", TrainConfig)
+def _read_legacy_checkpoint(path, device="cpu"):
+    # Old training runs saved this dataclass under either module name.
+    with torch.serialization.safe_globals([TrainConfig, (TrainConfig, "__main__.TrainConfig")]):
+        return torch.load(path, map_location=device, weights_only=True)
 
 ModelT = AudioLM | CoarseToFineAudioLM | DiT
 _model_cache: dict[str, ModelT] = {}
@@ -94,19 +92,16 @@ def get_available_ae_checkpoints(directory: str | Path | None = None) -> list[st
 
 
 def detect_checkpoint_type(path: str | Path) -> str:
-    """Peek at checkpoint keys to determine model type without loading weights.
+    """Read checkpoint keys to determine the model type.
 
     Returns one of: 'dit', 'two_stage', 'single'.
     """
-    try:
-        ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
-        if "dit" in ckpt:
-            return "dit"
-        if "coarse" in ckpt:
-            return "two_stage"
-        return "single"
-    except Exception:
-        return "single"
+    ckpt = _read_legacy_checkpoint(path, "meta")
+    if "dit" in ckpt:
+        return "dit"
+    if "coarse" in ckpt:
+        return "two_stage"
+    return "single"
 
 
 def _strip_orig_mod(sd: dict) -> dict:
@@ -135,7 +130,7 @@ def load_ae_checkpoint(path: str | Path, device: str = "cpu",
     if path in _ae_cache:
         return _ae_cache[path].to(device)
 
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt = _read_legacy_checkpoint(path, device)
     sd = ckpt.get("model", ckpt)
     sd = _strip_orig_mod(sd)
 
@@ -207,7 +202,7 @@ def load_checkpoint(path: str | Path, device: str = "cpu",
             ae = ae.to(device)
         return model, ae
 
-    ckpt = torch.load(path, map_location=device, weights_only=False)
+    ckpt = _read_legacy_checkpoint(path, device)
 
     if "dit" in ckpt:
         # --- Diffusion checkpoint ---

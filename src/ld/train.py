@@ -111,7 +111,8 @@ def _load_expanded_depth(target, state, source_layers):
 
 
 def model_from_checkpoint(path, device='cpu', weights='ema'):
-    payload = load_checkpoint(path, device)
+    # Copy only the requested model into device memory; optimizer state stays on CPU.
+    payload = load_checkpoint(path)
     cfg = LDTrainConfig.from_dict(payload['train_config'])
     model = LatentDiT(cfg.model).to(device)
     model.load_state_dict(payload[weights], strict=True)

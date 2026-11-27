@@ -15,7 +15,7 @@ from src.ar.pattern import delayed_pattern
 from src.ar.sampling import sample_codes
 from src.ar.train import evaluate, train
 
-from test_data_checkpoint_train import make_config
+from .test_data_checkpoint_train import make_config
 
 
 def test_bucket_boundaries():

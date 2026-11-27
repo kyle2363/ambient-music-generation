@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import sys
+from datetime import date
+import pickle
 import tempfile
 from pathlib import Path
 
@@ -19,12 +20,6 @@ from src.gui.inference import (
     get_available_ae_checkpoints,
 )
 from src.gui.audio_io import save_wav
-
-
-# The checkpoint unpickler looks for TrainConfig in __main__.
-# Mirror the strategy used in inference.py so tests can load checkpoints.
-torch.serialization.add_safe_globals([(TrainConfig, "__main__.TrainConfig"), TrainConfig])
-setattr(sys.modules.get("__main__", sys.modules["builtins"]), "TrainConfig", TrainConfig)
 
 
 def _make_tiny_model() -> AudioLM | CoarseToFineAudioLM:
@@ -204,6 +199,15 @@ def test_detect_checkpoint_type(tmp_path):
         "config": TrainConfig(mode="diffusion"),
     }, p3)
     assert detect_checkpoint_type(str(p3)) == "dit"
+
+
+def test_legacy_gui_rejects_unlisted_checkpoint_metadata(tmp_path):
+    from src.gui.inference import load_ae_checkpoint
+    path = tmp_path / "extra-metadata.pt"
+    torch.save({"step_date": date(2020, 1, 1)}, path)
+    for load in (detect_checkpoint_type, load_checkpoint, load_ae_checkpoint):
+        with pytest.raises(pickle.UnpicklingError):
+            load(path)
 
 
 def test_load_dit_checkpoint(tmp_path):

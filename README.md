@@ -6,11 +6,11 @@ I built two ways to generate music, one that predicts compressed audio tokens an
 
 **Listen** · [One minute of stereo diffusion](docs/project-review/media/ld-oscar.mp3) · [30 seconds of autoregressive generation](docs/project-review/media/ar-oscar.mp3) · [Generated continuation after an eight-second prompt](docs/project-review/media/ld-continuation.mp3)
 
-The [project report](docs/project-review/REPORT.md) follows the first one-clip experiment through the final runs on Brown’s Oscar cluster. It includes the same seed sampled at two checkpoints, a context-length experiment, and the full-validation result. Open the [listening gallery](docs/project-review/listen.html) locally for all six examples.
+**Try it from a fresh clone.** Open `docs/project-review/listen.html` in your browser to play all six examples. The gallery and audio are included and work offline. [Listening gallery](docs/project-review/listen.html)
+
+The report follows the first one-clip experiment through the final runs on Brown’s Oscar cluster. It includes the same seed sampled at two checkpoints, a context-length experiment, and the full-validation result. [Project report](docs/project-review/REPORT.md)
 
 ## AR v2 command reference
-
-
 
 Unconditional delayed-parallel autoregressive music model over frozen
 **EnCodec-32k** codes (4 codebooks × 2048 entries, 50 Hz, 32 kHz mono). Runtime:
@@ -20,22 +20,23 @@ unchanged for old weights only.
 **No trained model is bundled.** Short correctness tests are allowed; sustained
 training or corpus encoding waits until the user says the computer is free.
 
-## Workflow
+## Reproducing a training run
+
+Set up the isolated Python environment described below. To encode corpus v2, the launcher needs the original v1 EnCodec inventory under `data/encodec_corpus` (manifest, binary cache, cache index and artist map), the recordings referenced by that inventory, and the codec weights. The inventory and recordings are local project inputs. If you already have an assembled v2 corpus at `data/encodec_corpus_v2`, start at step 2.
 
 ```powershell
 # 1. Encode corpus v2 (~1.5-2.5 h, GPU ~3 GB). Ctrl+C anytime; rerun the same command to resume.
-Encode_EnCodec.cmd
-# 2. Train in bursts (default 90 minutes). Rerun to continue from runs/ar_encodec_v2/last.pt.
-Train_EnCodec_Burst.cmd 90
-# 3. Listen: routine samples land in runs/ar_encodec_v2/samples/step_XXXXXX/ every 5,000 updates, or
-.\.venv-ar\Scripts\python.exe -m src.ar.generate --checkpoint runs/ar_encodec_v2/best.pt --seconds 20 --out runs/sample.wav
+.\Encode_EnCodec.cmd
+# 2. Train the v3 recipe on corpus v2. Rerun to resume runs/ar_encodec_v3/last.pt.
+.\Train_EnCodec_Burst.cmd 90
+# 3. The run exports samples every 2,500 updates. Generate another clip from its best checkpoint.
+.\.venv-ar\Scripts\python.exe -m src.ar.generate --checkpoint runs/ar_encodec_v3/best.pt --seconds 20 --out runs/sample.wav
 # 4. Larger listening set + browser gallery (inference only, ~2 min on GPU):
-.\.venv-ar\Scripts\python.exe -m bench.ar_encodec_listen --checkpoint runs/ar_encodec_v2/best.pt --out runs/ar_encodec_v2/listening
-Listen_EnCodec.cmd
+.\.venv-ar\Scripts\python.exe -m bench.ar_encodec_listen --checkpoint runs/ar_encodec_v3/best.pt --out runs/ar_encodec_v3/listening
+.\.venv-ar\Scripts\python.exe -m http.server 7865 --bind 127.0.0.1 --directory runs/ar_encodec_v3/listening
 ```
 
-`Listen_EnCodec.cmd` serves `runs/ar_encodec/listening_final` (the first run);
-point `--directory` at another listening folder to browse a newer set.
+Open `http://127.0.0.1:7865/` while the server is running. The historical `Listen_EnCodec.cmd` launcher serves the first run’s gallery.
 
 ## Corpus v2
 
@@ -46,7 +47,7 @@ as of 2026-11-08), into `data/encodec_corpus_v2`. Unreadable or too-short files
 are skipped and listed in `complete.json`. **To add songs later**, put them in
 `train_data` and rerun `Encode_EnCodec.cmd`: only new files are encoded and
 existing songs keep their split. Per recording: mono, 32 kHz, 40 dB edge
-trim, **first 20 minutes only**, then a **boost-only** loudness step: quieter
+trim, a duration cap (60 minutes in the launcher, with per-recording overrides), then a **boost-only** loudness step: quieter
 tracks are raised toward **-16 LUFS** (at most +30 dB, never past a **-1 dBTP**
 true peak); nothing is turned down, limited or compressed.
 `python -m bench.loudness_review measure|export` reviews the gains with
@@ -104,8 +105,8 @@ A with `exclude_end_seconds` 30 in place of the soft end ramp: no training crop
 reaches the last 30 s of its recording, and recordings too short for one full
 crop before the cutoff are never drawn (0 = off, the schedule is then
 unchanged). The cache and validation windows are untouched.
-Run D (`configs/ar_v4a_d.json`, `Train_V4a_D.cmd`, into `runs/ar_v4a_d`, not yet
-trained) is the hybrid: `exclude_end_seconds` 15, then an S-curve over the 20 s
+Run D (`configs/ar_v4a_d.json`, `Train_V4a_D.cmd`, 20,000 updates in
+`runs/ar_v4a_d`) uses `exclude_end_seconds` 15, then an S-curve over the 20 s
 before the cutoff rising from `edge_end_floor` 0.05 to full weight
 (`edge_end_floor` is the end ramp's own floor; unset, it equals `edge_floor`).
 `python -m bench.ar_v4_diagnose --control ... --conditioned ... --out ...`

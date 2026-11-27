@@ -50,6 +50,7 @@ def loudness_envelope(x, rate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', default='runs/ar_encodec/best.pt')
+    parser.add_argument('--manifest', help='Override the location of the training corpus manifest')
     parser.add_argument('--out', default='runs/ar_encodec/listening_final')
     parser.add_argument('--seconds', type=float, default=20)
     parser.add_argument('--prompt-seconds', type=float, default=5)
@@ -63,8 +64,11 @@ def main():
 
     t0 = time.time()
     model, metadata = load_model(args.checkpoint, device=args.device)
-    store = CodeStore('data/encodec_corpus/manifest.json')
-    names = song_names('data/encodec_corpus')
+    manifest = Path(args.manifest or metadata['train_config']['manifest'])
+    store = CodeStore(manifest)
+    if store.fingerprint != metadata['dataset_fingerprint']:
+        raise ValueError('Listening corpus differs from the checkpoint training corpus')
+    names = song_names(manifest.parent)
     codec = make_codec(store.manifest['codec'], device=args.device)
     rate, fps = codec.sample_rate, store.frame_rate
     frames, prompt_frames = math.ceil(args.seconds*fps), round(args.prompt_seconds*fps)
@@ -87,6 +91,8 @@ def main():
     # Each job: one prompt window; `takes` lists (setting_name, setting) to sample.
     jobs = []
     for stem, name in FAVOURITES.items():
+        if stem not in by_stem or store.groups[by_stem[stem]]['frames'] < frames:
+            continue
         gid = by_stem[stem]
         for fraction in (.1, .35, .6, .85):
             jobs.append({'section': 'favourites', 'group': gid, 'song': name, 'split': split_of[gid],
@@ -97,7 +103,7 @@ def main():
         pool = long_enough(sorted(splits[split]))
         if section == 'train':
             pool = [g for g in pool if not set(store.groups[g]['stems']) & set(FAVOURITES)]
-        for gid in rng.sample(pool, count):
+        for gid in rng.sample(pool, min(count, len(pool))):
             jobs.append({'section': section, 'group': gid, 'song': title(gid), 'split': split,
                          'start': start_at(gid, rng.uniform(.1, .9)), 'takes': [('A', MAIN)]})
 
