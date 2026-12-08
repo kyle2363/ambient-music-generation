@@ -17,8 +17,8 @@ Unconditional delayed-parallel autoregressive music model over frozen
 `src/ar/`. Legacy flat AR, autoencoder and diffusion code (`src/*.py`) is kept
 unchanged for old weights only.
 
-**No trained model is bundled.** Short correctness tests are allowed; sustained
-training or corpus encoding waits until the user says the computer is free.
+**No trained model is bundled.** Neither the trained checkpoints nor the training
+recordings are distributed with this repository.
 
 ## Reproducing a training run
 
@@ -170,7 +170,7 @@ for the VAE below). Stack: PyTorch 2.13 CUDA 13,
 TorchAudio 2.11. EnCodec-32k weights are CC-BY-NC (non-commercial use). The
 trainer imports no GUI, plotting or codec code; it reads cached codes.
 
-Announced tiny GPU checks (memorization/correctness, not music quality):
+Tiny GPU checks (memorization/correctness, not music quality):
 
 ```powershell
 # Two width-128 models, one 4-second clip, at most 45 training seconds each.
@@ -195,21 +195,21 @@ in, then fetch only its `vae` folder; no code here downloads it:
 
 ```powershell
 .\.venv-ar\Scripts\hf.exe download stabilityai/stable-audio-open-1.0 --include "vae/*"
-# Announced GPU check, inference only: 10 mid-song validation excerpts of 30 s.
+# GPU check, inference only: 10 mid-song validation excerpts of 30 s.
 .\.venv-ar\Scripts\python.exe -m bench.ld_vae_recon --device cuda
 .\.venv-ar\Scripts\python.exe -m pytest tests/ld -q
-# Sustained training, needs readiness. Stops and saves after --max-minutes; resume with --resume.
+# Sustained training. Stops and saves after --max-minutes; resume with --resume.
 .\.venv-ar\Scripts\python.exe -m src.ld.train --config configs/ld_v1_small.json --device cuda --max-minutes 180
 .\.venv-ar\Scripts\python.exe -m src.ld.train --config configs/ld_v1_small.json --device cuda --resume runs/ld_v1_small/last.pt
 # Samples (EMA): unconditional windows and 8 s-prefix continuations of validation songs.
 .\.venv-ar\Scripts\python.exe -m src.ld.generate --checkpoint runs/ld_v1_small/last.pt --device cuda
-# 60 s windows, warm-started from ld_v1_base step 30k; needs readiness, plug the laptop in.
+# 60 s windows, warm-started from ld_v1_base step 30k.
 .\Train_LD_60s.cmd
 # Long pieces from it can carry up to 30 s of context between windows.
 .\.venv-ar\Scripts\python.exe -m src.ld.generate --checkpoint runs/ld_v1_base_60s/last.pt --device cuda --count 4 --prompts 4 --long 3 --long-seconds 180 --context-seconds 30
-# Memorisation search over generated samples (announced short GPU check when wavs must be re-encoded).
+# Memorisation search over generated samples (short GPU check when wavs must be re-encoded).
 .\.venv-ar\Scripts\python.exe -m src.ld.memorisation --samples runs/ld_v1_base/samples_030000 runs/ld_v1_base/long_030000 --device cuda
-# Corpus-scale, foreground only, needs readiness. First time 20 files with seam checks:
+# Corpus-scale, run in the foreground. First time 20 files with seam checks:
 .\.venv-ar\Scripts\python.exe -m src.ld.encode --out-dir data/sao_latents_v1 --device cuda --stop-after 20 --check-seams 3
 # Rerun without --stop-after to resume and finish; manifest.json appears at the end.
 .\.venv-ar\Scripts\python.exe -m src.ld.encode --out-dir data/sao_latents_v1 --device cuda

@@ -67,17 +67,8 @@ events.out.tfevents.*
 /bench/trace*.json
 *.prof
 
-# Dreamscape research outputs retained locally
-/research/**/*.npy
-/research/**/*.npz
-/research/dreamscape_youtube/*.json
-!/research/dreamscape_youtube/onmyown.json
-/research/dreamscape_youtube/song_urls.txt
-/research/dreamscape_youtube/extended_urls.txt
-/research/dreamscape_youtube/DUPLICATE_CHECK.txt
-/research/dreamscape_youtube/SONG_LINKS.md
-/research/dreamscape_youtube/SONG_LINKS_v2.md
-/research/dreamscape_youtube/SONG_LINKS_v3.md
+# Local research notes, not published
+/research/
 
 # OS files
 Thumbs.db
